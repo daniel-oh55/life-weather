@@ -22,9 +22,10 @@ pnpm dev:mobile
 
 ## Development Build
 
-- `eas.json`에 최소한의 `development` 프로파일이 정의되어 있습니다.
-- 실제 Development Build(로컬 또는 EAS)는 Android package name과 EAS project ID가 확정된 후
-  진행합니다. 현재는 둘 다 미확정 상태입니다.
+- `eas.json`에 `development`(APK)와 `production`(AAB) 프로파일이 정의되어 있습니다.
+- EAS project는 연결되어 있고 Android package 이름은 EAS 환경변수
+  `LIFE_WEATHER_ANDROID_PACKAGE`로 공급합니다. 빌드 진행 상태는
+  [`docs/PROJECT_STATE.md`](../../docs/PROJECT_STATE.md)를 참고하세요.
 
 ## 주의
 
