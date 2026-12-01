@@ -20,6 +20,7 @@ import {
   PRODUCTION_WEATHER_PRODUCT,
   type ProductionWeatherRouteOptions,
 } from './weather-route.js';
+import type { UpstreamFailureLogEntry } from './upstream-call-cache.js';
 
 /**
  * These tests assemble the **real** PR #31 production `/weather` route composition
@@ -266,7 +267,13 @@ function dispatchFetch(handlers: {
     if (requestUrl.pathname.endsWith('/getUltraSrtNcst')) {
       const index = ultraSrtNcstCallCount;
       ultraSrtNcstCallCount += 1;
-      return Promise.resolve(handlers.ultraSrtNcst(index));
+      // Answer one macrotask later than the hourly endpoint: hourly and current now run in
+      // parallel, and this keeps the order of their source-metadata clock reads deterministic.
+      return new Promise<Response>((resolve) => {
+        setTimeout(() => {
+          resolve(handlers.ultraSrtNcst(index));
+        }, 0);
+      });
     }
     throw new Error(`test setup: unexpected fetch path ${requestUrl.pathname}`);
   }) as unknown as typeof fetch;
@@ -364,7 +371,13 @@ function dispatchFetchWithAirKorea(handlers: {
     if (requestUrl.pathname.endsWith('/getUltraSrtNcst')) {
       const index = ultraSrtNcstCallCount;
       ultraSrtNcstCallCount += 1;
-      return Promise.resolve(handlers.ultraSrtNcst(index));
+      // Answer one macrotask later than the hourly endpoint: hourly and current now run in
+      // parallel, and this keeps the order of their source-metadata clock reads deterministic.
+      return new Promise<Response>((resolve) => {
+        setTimeout(() => {
+          resolve(handlers.ultraSrtNcst(index));
+        }, 0);
+      });
     }
     if (requestUrl.pathname.endsWith('/getTMStdrCrdnt')) {
       return Promise.resolve(handlers.tmCoordinate());
@@ -628,8 +641,8 @@ describe('createProductionWeatherRouteDependencies — service adapter', () => {
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const deps = createProductionWeatherRouteDependencies({
@@ -847,8 +860,8 @@ describe('createProductionWeatherRouteDependencies — service key fail-fast', (
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const app = buildApp({ serviceKey: FAKE_KMA_SERVICE_KEY, airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY, fetchImpl, clock });
@@ -903,8 +916,8 @@ describe('production app integration — POST /weather', () => {
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const app = buildApp({
@@ -967,8 +980,8 @@ describe('production app integration — POST /weather', () => {
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const app = buildApp({
@@ -1016,8 +1029,8 @@ describe('production app integration — POST /weather', () => {
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
       AIRKOREA_FETCHED_AT_EPOCH_MS,
     ]);
@@ -1101,8 +1114,8 @@ describe('production app integration — POST /weather', () => {
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const app = buildApp({
@@ -1254,18 +1267,17 @@ describe('production app integration — POST /weather', () => {
     const res = await app.request(request);
 
     // The hourly primary attempt saw the aborted signal and never fetched → a no-selection hourly
-    // success, which (per PR #77) still attempts current. The current request factory reads the same
-    // injected clock, and the current provider also sees the pre-aborted signal and makes no fetch — its
-    // resolved failure degrades to current: null. Still a 200 overview overall.
-    expect(res.status).toBe(200);
+    // result. The current request factory reads the same injected clock, and the current provider
+    // also sees the pre-aborted signal and makes no fetch — its resolved failure degrades to
+    // current: null. With neither weather section available the route answers a retryable 503
+    // (nobody is listening on an aborted request, but the status must not claim success).
+    expect(res.status).toBe(503);
     const body = (await res.json()) as WeatherResponseV1;
-    if (!body.ok) {
-      throw new Error('expected a success response');
+    if (body.ok) {
+      throw new Error('expected an error response');
     }
-    expect(body.data.hourly).toEqual([]);
-    expect(body.data.current).toBeNull();
-    expect(body.data.missingSections).toContain('HOURLY');
-    expect(body.data.missingSections).toContain('CURRENT');
+    expect(body.error.code).toBe('PROVIDER_UNAVAILABLE');
+    expect(body.error.retryable).toBe(true);
     expect(calls).toHaveLength(0);
     // Hourly request plan built once, then the current request built once; neither source was selected,
     // so neither metadata resolver ever read the clock.
@@ -1303,8 +1315,8 @@ describe('production /weather — secret marker never leaks into a response', ()
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const app = buildApp({ serviceKey: markerKey, airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY, fetchImpl, clock });
@@ -1369,5 +1381,262 @@ describe('production /weather — secret marker never leaks into a response', ()
     expect(text).not.toContain(SECRET_KEY_MARKER);
     expect(text).not.toContain(internalSentinel);
     consoleErrorSpy.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Upstream protection — the production route caches its five upstream calls in memory and logs
+// upstream failures (see ./upstream-call-cache.ts and ./upstream-call-policies.ts).
+// ---------------------------------------------------------------------------
+
+describe('production /weather — in-memory upstream cache', () => {
+  /** A controllable cache clock plus a captured failure log, injected as the upstream runtime. */
+  function upstreamRuntimeHarness() {
+    let nowMs = 0;
+    const logs: UpstreamFailureLogEntry[] = [];
+    return {
+      upstreamRuntime: {
+        now: () => nowMs,
+        logFailure: (entry: UpstreamFailureLogEntry) => {
+          logs.push(entry);
+        },
+      },
+      logs,
+      advance: (ms: number) => {
+        nowMs += ms;
+      },
+    };
+  }
+
+  function countByPath(calls: readonly FetchRecord[]): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const call of calls) {
+      const name = (call.url as URL).pathname.split('/').pop() ?? '';
+      counts[name] = (counts[name] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  function allSuccessHandlers() {
+    return {
+      vilageFcst: () => jsonOk(successBody(completeShortSlotItems('0500'))),
+      ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
+      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([tmCoordinateItem()])),
+      nearbyStation: () => jsonOk(nearbyStationSuccessBody([nearbyStationItem()])),
+      currentAirQuality: () => jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
+    };
+  }
+
+  it('answers a repeated identical request without any further upstream call', async () => {
+    const { fetchImpl, calls } = dispatchFetchWithAirKorea(allSuccessHandlers());
+    const { upstreamRuntime, logs } = upstreamRuntimeHarness();
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      upstreamRuntime,
+    });
+
+    const first = await postWeather(app, { body: leafRequestBody() });
+    expect(first.status).toBe(200);
+    expect(calls).toHaveLength(5);
+
+    const second = await postWeather(app, { body: leafRequestBody() });
+    expect(second.status).toBe(200);
+    expect(calls).toHaveLength(5);
+
+    const firstBody = (await first.json()) as WeatherResponseV1;
+    const secondBody = (await second.json()) as WeatherResponseV1;
+    if (!firstBody.ok || !secondBody.ok) {
+      throw new Error('expected success responses');
+    }
+    expect(secondBody.data.hourly).toEqual(firstBody.data.hourly);
+    expect(secondBody.data.current).toEqual(firstBody.data.current);
+    expect(secondBody.data.airQuality.current).toEqual(firstBody.data.airQuality.current);
+    expect(secondBody.data.airQuality.current).not.toBeNull();
+    expect(logs).toHaveLength(0);
+  });
+
+  it('re-fetches only the air-quality measurement once its short TTL has passed', async () => {
+    const { fetchImpl, calls } = dispatchFetchWithAirKorea(allSuccessHandlers());
+    const { upstreamRuntime, advance } = upstreamRuntimeHarness();
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      upstreamRuntime,
+    });
+
+    await postWeather(app, { body: leafRequestBody() });
+    advance(10 * 60 * 1000);
+    const res = await postWeather(app, { body: leafRequestBody() });
+
+    expect(res.status).toBe(200);
+    expect(countByPath(calls)).toEqual({
+      getVilageFcst: 1,
+      getUltraSrtNcst: 1,
+      getTMStdrCrdnt: 1,
+      getNearbyMsrstnList: 1,
+      getMsrstnAcctoRltmMesureDnsty: 2,
+    });
+  });
+
+  it('shares one set of upstream calls between two overlapping identical requests', async () => {
+    const { fetchImpl, calls } = dispatchFetchWithAirKorea(allSuccessHandlers());
+    const { upstreamRuntime } = upstreamRuntimeHarness();
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      upstreamRuntime,
+    });
+
+    const [first, second] = await Promise.all([
+      postWeather(app, { body: leafRequestBody() }),
+      postWeather(app, { body: leafRequestBody() }),
+    ]);
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(calls).toHaveLength(5);
+  });
+
+  it('logs an upstream failure without the key or URL, and retries it on the next request', async () => {
+    const { fetchImpl, calls } = dispatchFetchWithAirKorea({
+      ...allSuccessHandlers(),
+      ultraSrtNcst: () => new Response('upstream unavailable', { status: 503 }),
+    });
+    const { upstreamRuntime, logs } = upstreamRuntimeHarness();
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      upstreamRuntime,
+    });
+
+    const first = await postWeather(app, { body: leafRequestBody() });
+    expect(first.status).toBe(200);
+    expect(logs).toEqual([
+      {
+        event: 'upstream_failure',
+        upstream: 'kma_current_observation',
+        kind: 'HTTP_ERROR',
+        status: 503,
+      },
+    ]);
+    const serializedLogs = JSON.stringify(logs);
+    expect(serializedLogs).not.toContain(FAKE_KMA_SERVICE_KEY);
+    expect(serializedLogs).not.toContain(FAKE_AIRKOREA_SERVICE_KEY);
+    expect(serializedLogs).not.toContain('http');
+
+    // The failed current observation is not cached: the second request asks upstream again, while
+    // every successful call is served from memory.
+    await postWeather(app, { body: leafRequestBody() });
+    expect(countByPath(calls)).toEqual({
+      getVilageFcst: 1,
+      getUltraSrtNcst: 2,
+      getTMStdrCrdnt: 1,
+      getNearbyMsrstnList: 1,
+      getMsrstnAcctoRltmMesureDnsty: 1,
+    });
+    expect(logs).toHaveLength(2);
+  });
+
+  it('issues the forecast, current-observation and AirKorea requests before any of them has answered', async () => {
+    const { fetchImpl } = dispatchFetchWithAirKorea(allSuccessHandlers());
+    const started: string[] = [];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Every upstream response is held back until the gate opens.
+    const gatedFetch = ((url: unknown, init?: RequestInit) => {
+      started.push((url as URL).pathname.split('/').pop() ?? '');
+      return gate.then(() => fetchImpl(url as URL, init));
+    }) as unknown as typeof fetch;
+    const { upstreamRuntime } = upstreamRuntimeHarness();
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl: gatedFetch,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      upstreamRuntime,
+    });
+
+    const pending = postWeather(app, { body: leafRequestBody() });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // With nothing answered yet, all three independent upstream chains are already in flight.
+    expect([...started].sort()).toEqual(['getTMStdrCrdnt', 'getUltraSrtNcst', 'getVilageFcst']);
+
+    release();
+    const res = await pending;
+    expect(res.status).toBe(200);
+    expect(started).toHaveLength(5);
+  });
+
+  it('answers a retryable 503 and logs both KMA failures when every weather upstream is down', async () => {
+    const { fetchImpl } = dispatchFetchWithAirKorea({
+      ...allSuccessHandlers(),
+      vilageFcst: () => new Response('upstream unavailable', { status: 503 }),
+      ultraSrtNcst: () => new Response('upstream unavailable', { status: 503 }),
+    });
+    const { upstreamRuntime, logs } = upstreamRuntimeHarness();
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      upstreamRuntime,
+    });
+
+    const res = await postWeather(app, { body: leafRequestBody() });
+
+    // Air quality alone is not a usable weather answer: the client gets an error it can retry.
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as WeatherResponseV1;
+    expect(weatherErrorResponseV1.safeParse(body).success).toBe(true);
+    if (body.ok) {
+      throw new Error('expected an error response');
+    }
+    expect(body.error.code).toBe('PROVIDER_UNAVAILABLE');
+    expect(body.error.retryable).toBe(true);
+    expectNoForbiddenKeys(body);
+    expectNoLeakage(body, 'upstream unavailable');
+
+    const loggedUpstreams = new Set(logs.map((entry) => entry.upstream));
+    expect(loggedUpstreams.has('kma_forecast')).toBe(true);
+    expect(loggedUpstreams.has('kma_current_observation')).toBe(true);
+    expect(logs.every((entry) => entry.kind === 'HTTP_ERROR' && entry.status === 503)).toBe(true);
+  });
+
+  it('writes one JSON line per upstream failure to console.warn by default', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { fetchImpl } = dispatchFetchWithAirKorea({
+      ...allSuccessHandlers(),
+      ultraSrtNcst: () => new Response('upstream unavailable', { status: 503 }),
+    });
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+    });
+
+    await postWeather(app, { body: leafRequestBody() });
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual({
+      event: 'upstream_failure',
+      upstream: 'kma_current_observation',
+      kind: 'HTTP_ERROR',
+      status: 503,
+    });
   });
 });

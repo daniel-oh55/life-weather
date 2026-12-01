@@ -200,14 +200,17 @@ function neverSourceMetadataResolver() {
 }
 
 // ---------------------------------------------------------------------------
-// KMA LOCATION failure — AirKorea never attempted.
+// KMA LOCATION failure — returned verbatim; the parallel AirKorea outcome is dropped.
 // ---------------------------------------------------------------------------
 
 describe('createKmaAirKoreaWeatherOverviewService — KMA LOCATION failure', () => {
-  it('returns the exact KMA LOCATION failure reference and calls AirKorea zero times', async () => {
+  it('returns the exact KMA LOCATION failure reference, dropping the AirKorea success', async () => {
     const kmaFailure = makeKmaLocationFailure();
     const kma = createKmaServiceStub(() => kmaFailure);
-    const airKorea = neverAirKoreaService();
+    const airKorea = createAirKoreaServiceStub(() => ({
+      ok: true,
+      current: makeCurrentAirQuality(),
+    }));
     const resolver = neverSourceMetadataResolver();
     const service = createKmaAirKoreaWeatherOverviewService(kma.service, airKorea.service, resolver);
 
@@ -217,19 +220,43 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA LOCATION failure', () 
     });
 
     expect(result).toBe(kmaFailure);
-    expect(airKorea.fetchCurrentAirQualityForLocation).not.toHaveBeenCalled();
+    // AirKorea was started alongside KMA, but its result plays no part in the outcome.
+    expect(airKorea.fetchCurrentAirQualityForLocation).toHaveBeenCalledTimes(1);
     expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it('returns the exact KMA LOCATION failure even when the parallel AirKorea call rejects or throws', async () => {
+    for (const airKorea of [
+      airKoreaServiceThatRejects(new Error('airkorea dropped rejection')),
+      airKoreaServiceThatSyncThrows(new Error('airkorea dropped sync throw')),
+    ]) {
+      const kmaFailure = makeKmaLocationFailure();
+      const kma = createKmaServiceStub(() => kmaFailure);
+      const service = createKmaAirKoreaWeatherOverviewService(
+        kma.service,
+        airKorea.service,
+        neverSourceMetadataResolver(),
+      );
+
+      // The dropped failure must neither replace the KMA result nor surface as unhandled.
+      expect(
+        await service.fetchCurrentHourlyWeatherOverviewForLocation({
+          product: KmaForecastProduct.SHORT_FORECAST,
+          location: makeLocation(),
+        }),
+      ).toBe(kmaFailure);
+      expect(airKorea.fetchCurrentAirQualityForLocation).toHaveBeenCalledTimes(1);
+    }
   });
 });
 
 // ---------------------------------------------------------------------------
-// KMA success — AirKorea called with the exact KMA baseline location.
+// KMA success — AirKorea is called with the caller's location, in parallel with KMA.
 // ---------------------------------------------------------------------------
 
 describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirKorea', () => {
-  it('calls AirKorea with { location } set to the exact kmaResult.overview.location reference', async () => {
-    const location = makeLocation();
-    const kmaResult = makeKmaSuccess(location);
+  it('calls AirKorea with a fresh { location } holding the exact caller location reference', async () => {
+    const kmaResult = makeKmaSuccess(makeLocation());
     const kma = createKmaServiceStub(() => kmaResult);
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
@@ -239,13 +266,53 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirK
     const resolver = neverSourceMetadataResolver();
     const service = createKmaAirKoreaWeatherOverviewService(kma.service, airKorea.service, resolver);
 
-    await service.fetchCurrentHourlyWeatherOverviewForLocation({
+    const input = {
       product: KmaForecastProduct.SHORT_FORECAST,
-      location: makeLocation({ id: 'caller-raw-input-must-be-ignored' }),
-    });
+      location: makeLocation({ id: 'caller-location' }),
+    };
+    await service.fetchCurrentHourlyWeatherOverviewForLocation(input);
 
     expect(airKorea.calls).toHaveLength(1);
-    expect(airKorea.calls[0]!.input.location).toBe(kmaResult.overview.location);
+    expect(Object.keys(airKorea.calls[0]!.input)).toEqual(['location']);
+    expect(airKorea.calls[0]!.input.location).toBe(input.location);
+  });
+
+  it('starts AirKorea while KMA is still pending, KMA first', async () => {
+    let resolveKma: (result: KmaLocationCurrentHourlyOverviewResult) => void = () => {};
+    const kma = createKmaServiceStub(
+      () =>
+        new Promise<KmaLocationCurrentHourlyOverviewResult>((resolve) => {
+          resolveKma = resolve;
+        }),
+    );
+    const airKorea = createAirKoreaServiceStub(() => ({
+      ok: false,
+      stage: 'LOCATION',
+      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+    }));
+    const service = createKmaAirKoreaWeatherOverviewService(
+      kma.service,
+      airKorea.service,
+      neverSourceMetadataResolver(),
+    );
+
+    const pending = service.fetchCurrentHourlyWeatherOverviewForLocation({
+      product: KmaForecastProduct.SHORT_FORECAST,
+      location: makeLocation(),
+    });
+
+    // Both collaborators are already running before KMA has produced anything.
+    expect(kma.fetchCurrentHourlyWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
+    expect(airKorea.fetchCurrentAirQualityForLocation).toHaveBeenCalledTimes(1);
+    expect(
+      kma.fetchCurrentHourlyWeatherOverviewForLocation.mock.invocationCallOrder[0],
+    ).toBeLessThan(airKorea.fetchCurrentAirQualityForLocation.mock.invocationCallOrder[0]!);
+
+    resolveKma(makeKmaSuccess());
+    const result = await pending;
+
+    expect(result.ok).toBe(true);
+    expect(airKorea.fetchCurrentAirQualityForLocation).toHaveBeenCalledTimes(1);
   });
 
   it('forwards the exact caller options/AbortSignal reference to both collaborators', async () => {
@@ -446,12 +513,37 @@ describe('createKmaAirKoreaWeatherOverviewService — unexpected throws/rejectio
         location: makeLocation(),
       }),
     ).toThrow(marker);
+    // KMA is called first, so its synchronous throw happens before AirKorea is started.
+    expect(airKorea.fetchCurrentAirQualityForLocation).not.toHaveBeenCalled();
   });
 
   it('rejects with the exact same reference on a KMA Promise rejection', async () => {
     const marker = new Error('kma rejected');
     const kma = createKmaServiceStub(() => Promise.reject(marker));
-    const airKorea = neverAirKoreaService();
+    const airKorea = createAirKoreaServiceStub(() => ({
+      ok: true,
+      current: makeCurrentAirQuality(),
+    }));
+    const service = createKmaAirKoreaWeatherOverviewService(
+      kma.service,
+      airKorea.service,
+      neverSourceMetadataResolver(),
+    );
+
+    await expect(
+      service.fetchCurrentHourlyWeatherOverviewForLocation({
+        product: KmaForecastProduct.SHORT_FORECAST,
+        location: makeLocation(),
+      }),
+    ).rejects.toBe(marker);
+    // AirKorea was started alongside KMA; its result is dropped.
+    expect(airKorea.fetchCurrentAirQualityForLocation).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with the KMA rejection, not the AirKorea one, when both reject', async () => {
+    const marker = new Error('kma rejected');
+    const kma = createKmaServiceStub(() => Promise.reject(marker));
+    const airKorea = airKoreaServiceThatRejects(new Error('airkorea rejected too'));
     const service = createKmaAirKoreaWeatherOverviewService(
       kma.service,
       airKorea.service,

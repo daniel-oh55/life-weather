@@ -408,25 +408,67 @@ describe('POST /weather — PREVIOUS (fallback) success', () => {
 });
 
 // ---------------------------------------------------------------------------
-// C — no-selection success (never promoted to an error).
+// C — no-selection success: 503 when no weather section exists at all, 200 when one still does.
 // ---------------------------------------------------------------------------
 
 describe('POST /weather — no-selection success', () => {
-  it('returns 200 with empty hourly/sources and HOURLY missing (not an error)', async () => {
+  it('answers a retryable 503 PROVIDER_UNAVAILABLE when the overview has neither current nor hourly', async () => {
     const result = makeSuccessResult(makeNoSelectionExecution());
+    expect(result.overview.current).toBeNull();
+    expect(result.overview.hourly).toEqual([]);
+    const app = mount(makeDeps({ executeOverview: resolveResult(result) }));
+
+    const res = await postWeather(app, { body: JSON.stringify(makeValidRequestBody()) });
+
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as WeatherResponseV1;
+    expect(weatherErrorResponseV1.safeParse(body).success).toBe(true);
+    if (body.ok) {
+      throw new Error('expected an error response');
+    }
+    expect(Object.keys(body).sort()).toEqual([...ERROR_TOP_KEYS]);
+    expect(Object.keys(body.error).sort()).toEqual([...API_ERROR_KEYS]);
+    expect(body.error.code).toBe('PROVIDER_UNAVAILABLE');
+    expect(body.error.message).toBe('Weather data is temporarily unavailable.');
+    expect(body.error.retryable).toBe(true);
+    expectNoForbiddenKeys(body);
+  });
+
+  it('still returns 200 when hourly is empty but a current observation is present', async () => {
+    const baseline = makeSuccessResult(makeNoSelectionExecution());
+    const result = {
+      ...baseline,
+      overview: {
+        ...baseline.overview,
+        current: {
+          observedAt: '2026-07-24T14:00:00+09:00',
+          condition: 'RAIN' as const,
+          temperatureCelsius: 24.5,
+          feelsLikeCelsius: null,
+          humidityPercent: 80,
+          windSpeedMetersPerSecond: 2.1,
+          windDirectionDegrees: 180,
+          precipitationLastHourMillimeters: 1.5,
+          visibilityMeters: null,
+        },
+        missingSections: baseline.overview.missingSections.filter(
+          (section) => section !== 'CURRENT',
+        ),
+      },
+    };
     const app = mount(makeDeps({ executeOverview: resolveResult(result) }));
 
     const res = await postWeather(app, { body: JSON.stringify(makeValidRequestBody()) });
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as WeatherResponseV1;
-    expect(body.ok).toBe(true);
     if (!body.ok) {
       throw new Error('expected a success response');
     }
     expect(body.data.hourly).toEqual([]);
-    expect(body.data.sources).toEqual([]);
+    expect(body.data.current).not.toBeNull();
     expect(body.data.missingSections).toContain('HOURLY');
+    expect(body.data.missingSections).not.toContain('CURRENT');
     expectNoForbiddenKeys(body);
   });
 });

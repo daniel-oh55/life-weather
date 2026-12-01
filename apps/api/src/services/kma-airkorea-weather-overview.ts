@@ -1,7 +1,7 @@
 /**
  * The **cross-provider location `WeatherOverview` application service**: the orchestration layer that
  * actually invokes the existing KMA `KmaLocationCurrentHourlyOverviewService` (PR #77/#81) and the PR
- * #85 `AirKoreaLocationCurrentAirQualityService`, in that order, and combines their results through
+ * #85 `AirKoreaLocationCurrentAirQualityService`, side by side, and combines their results through
  * the `weather-overview-air-quality-overlay.ts` overlay.
  *
  * Pipeline it connects:
@@ -9,9 +9,10 @@
  * ```text
  * { product, location }
  *   → kmaService.fetchCurrentHourlyWeatherOverviewForLocation(input, options)
- *   → LOCATION failure → returned verbatim (AirKorea is never attempted)
- *   → KMA success      → airKoreaService.fetchCurrentAirQualityForLocation(
- *          { location: kmaResult.overview.location }, options)
+ *   ∥ airKoreaService.fetchCurrentAirQualityForLocation(
+ *          { location: input.location }, options)        (started at the same time)
+ *   → KMA LOCATION failure → returned verbatim (the AirKorea outcome is dropped)
+ *   → KMA success      → await the AirKorea call that is already running
  *        → ok:true  → resolve live AirKorea source metadata → overlay({ current, source })
  *        → ok:false → overlay(null)                                   // uniform degradation
  *   → { ok: true, selection: kmaResult.selection, overview }
@@ -21,17 +22,19 @@
  *
  * Execution always begins with the KMA combined current+hourly service, called with the caller's
  * exact `input`/`options` references (never cloned or reconstructed). A KMA top-level `LOCATION`
- * failure is returned **verbatim** — the exact result reference — and AirKorea is never attempted:
- * an unsupported location must not trigger unnecessary AirKorea work. Every KMA `{ ok: true }` result
- * (including one where hourly itself degraded internally) proceeds to AirKorea.
+ * failure is returned **verbatim** — the exact result reference — and the AirKorea call that was
+ * started alongside it is simply not consumed: its result, failure, or rejection is dropped. Every
+ * KMA `{ ok: true }` result (including one where hourly itself degraded internally) is combined
+ * with AirKorea.
  *
- * ### AirKorea input — the KMA baseline location, not the caller's raw input
+ * ### AirKorea input — the caller's location
  *
- * After a KMA success, this service calls AirKorea with a **fresh** input object containing exactly
- * `{ location: kmaResult.overview.location }` — the parsed location the KMA pipeline already
- * produced, by exact reference. It does not use the caller's raw `input.location` or any other
- * trace. The caller's exact `options` reference (or `undefined` when omitted) is forwarded to
- * AirKorea unchanged — no clone, no new `AbortController`, no combined signal.
+ * AirKorea is called with a **fresh** input object containing exactly
+ * `{ location: input.location }`, the caller's location by exact reference, because the call starts
+ * before KMA has produced anything. The AirKorea service validates the location itself and rejects
+ * an unsupported one before issuing any upstream request. The caller's exact `options` reference
+ * (or `undefined` when omitted) is forwarded to AirKorea unchanged — no clone, no new
+ * `AbortController`, no combined signal.
  *
  * ### AirKorea failure degradation policy
  *
@@ -49,16 +52,20 @@
  * ### Unexpected throws/rejections are not degraded
  *
  * Only a **resolved** AirKorea result with `ok: false` is degraded to `airQuality: null`. A KMA
- * synchronous throw, a KMA Promise rejection, an AirKorea synchronous throw, an AirKorea Promise
- * rejection, a source-metadata-resolver throw, or an overlay throw are never caught or degraded —
- * each propagates as the exact same error/rejection reference. There is no broad `try`/`catch`.
+ * synchronous throw, a KMA Promise rejection, a source-metadata-resolver throw, or an overlay throw
+ * is never caught or degraded — each propagates as the exact same error/rejection reference. After
+ * a KMA success, an AirKorea synchronous throw or an AirKorea Promise rejection likewise rejects
+ * the returned Promise with the exact same reference.
  *
- * ### Execution order — sequential, not concurrent
+ * ### Execution order — both calls start together, KMA decides
  *
- * The method is intentionally **not** `async`. It calls the KMA service synchronously and
- * `.then()`s its result; only inside that fulfillment handler, and only on a KMA success, does it
- * call AirKorea and `.then()` its result to build the aggregate. `Promise.all` /
- * `Promise.allSettled` / eager parallel AirKorea execution are deliberately not used.
+ * The method is intentionally **not** `async`. It calls the KMA service synchronously first, so a
+ * KMA synchronous throw propagates before AirKorea is started at all. It then starts AirKorea
+ * straight away through {@link startInParallel}, so the AirKorea round trips overlap with KMA's
+ * instead of adding up. The KMA outcome is still awaited first and stays authoritative: a KMA
+ * rejection or `LOCATION` failure wins and whatever AirKorea did is dropped (an AirKorea
+ * synchronous throw or rejection in that case is neither surfaced nor left unhandled); only on a
+ * KMA success is the already-running AirKorea call awaited and overlaid.
  *
  * ### Result contract — exactly `KmaLocationCurrentHourlyOverviewResult`-compatible
  *
@@ -88,6 +95,7 @@ import type {
   KmaLocationCurrentHourlyOverviewResult,
   KmaLocationCurrentHourlyOverviewService,
 } from './kma-location-current-hourly-overview.js';
+import { startInParallel } from './start-in-parallel.js';
 import {
   overlayAirKoreaCurrentAirQualityOnWeatherOverview,
   type AirQualityCurrentOverlayInput,
@@ -109,14 +117,14 @@ export type KmaAirKoreaWeatherOverviewResult = KmaLocationCurrentHourlyOverviewR
 /** The service's single public method. */
 export interface KmaAirKoreaWeatherOverviewService {
   /**
-   * Run the KMA combined current+hourly overview service; return its `LOCATION` failure verbatim, or
-   * otherwise run the PR #85 AirKorea current air-quality service against the KMA baseline's location
-   * and overlay both through `overlayAirKoreaCurrentAirQualityOnWeatherOverview` (degrading any
-   * resolved AirKorea `ok: false` to `airQuality: null`). Not `async`: a KMA synchronous throw
-   * propagates synchronously; a KMA rejection, an AirKorea synchronous throw/rejection, a
-   * source-metadata-resolver throw, or an overlay throw reject the returned Promise with the same
-   * reference. `options` is forwarded to both collaborators by reference (or `undefined` when
-   * omitted).
+   * Start the KMA combined current+hourly overview service and the PR #85 AirKorea current
+   * air-quality service together; return the KMA `LOCATION` failure verbatim, or otherwise overlay
+   * both through `overlayAirKoreaCurrentAirQualityOnWeatherOverview` (degrading any resolved
+   * AirKorea `ok: false` to `airQuality: null`). Not `async`: a KMA synchronous throw propagates
+   * synchronously; a KMA rejection, or — after a KMA success — an AirKorea synchronous
+   * throw/rejection, a source-metadata-resolver throw, or an overlay throw rejects the returned
+   * Promise with the same reference. `options` is forwarded to both collaborators by reference (or
+   * `undefined` when omitted).
    */
   readonly fetchCurrentHourlyWeatherOverviewForLocation: (
     input: KmaAirKoreaWeatherOverviewInput,
@@ -148,46 +156,47 @@ export function createKmaAirKoreaWeatherOverviewService(
       // runs.
       const kmaPromise = kmaService.fetchCurrentHourlyWeatherOverviewForLocation(input, options);
 
+      // Step 2: AirKorea starts right away so its round trips overlap with KMA's. It gets the
+      // caller's location and exact options reference. Its outcome is consumed only if KMA
+      // succeeds; a synchronous throw or rejection stays parked until then.
+      const airKoreaPromise = startInParallel(() =>
+        airKoreaService.fetchCurrentAirQualityForLocation({ location: input.location }, options),
+      );
+
       return kmaPromise.then((kmaResult) => {
-        // Step 2: a top-level LOCATION failure is returned exactly as the KMA service produced it.
-        // AirKorea is never attempted for an unsupported location.
+        // Step 3: a top-level LOCATION failure is returned exactly as the KMA service produced it.
+        // Whatever AirKorea did is dropped.
         if (!kmaResult.ok) {
           return kmaResult;
         }
 
-        // Step 3: every KMA success proceeds to AirKorea, using the KMA baseline's own parsed
-        // location (never the caller's raw input) and the caller's exact options reference.
-        return airKoreaService
-          .fetchCurrentAirQualityForLocation(
-            { location: kmaResult.overview.location },
-            options,
-          )
-          .then((airKoreaResult) => {
-            // Step 4: a resolved AirKorea failure (any stage) degrades to `airQuality: null`
-            // uniformly, without inspecting or exposing its stage. A resolved AirKorea success
-            // resolves live source metadata exactly once and reaches the overlay by exact
-            // reference.
-            const overlayInput: AirQualityCurrentOverlayInput = airKoreaResult.ok
-              ? {
-                  baseline: kmaResult.overview,
-                  airQuality: {
-                    current: airKoreaResult.current,
-                    source: airKoreaSourceMetadataResolver(),
-                  },
-                }
-              : {
-                  baseline: kmaResult.overview,
-                  airQuality: null,
-                };
+        // Step 4: every KMA success is combined with the AirKorea call that is already running.
+        return airKoreaPromise.then((airKoreaResult) => {
+          // Step 5: a resolved AirKorea failure (any stage) degrades to `airQuality: null`
+          // uniformly, without inspecting or exposing its stage. A resolved AirKorea success
+          // resolves live source metadata exactly once and reaches the overlay by exact
+          // reference.
+          const overlayInput: AirQualityCurrentOverlayInput = airKoreaResult.ok
+            ? {
+                baseline: kmaResult.overview,
+                airQuality: {
+                  current: airKoreaResult.current,
+                  source: airKoreaSourceMetadataResolver(),
+                },
+              }
+            : {
+                baseline: kmaResult.overview,
+                airQuality: null,
+              };
 
-            const overview = overlayAssembler(overlayInput);
+          const overview = overlayAssembler(overlayInput);
 
-            return {
-              ok: true,
-              selection: kmaResult.selection,
-              overview,
-            };
-          });
+          return {
+            ok: true,
+            selection: kmaResult.selection,
+            overview,
+          };
+        });
       });
     },
   };

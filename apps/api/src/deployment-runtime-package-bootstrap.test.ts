@@ -114,6 +114,12 @@ describe('shared runtime package bootstrap', () => {
     expect(vercelConfig.includeFiles).toBeUndefined();
     expect(vercelConfig.env).toBeUndefined();
   });
+
+  it('vercel.json pins the function to Seoul, next to the Korean upstream APIs', () => {
+    // KMA and AirKorea are served from Korea and every request makes up to five calls to them, so
+    // running the function in the default (US) region would add a Pacific round trip to each.
+    expect(vercelConfig.regions).toEqual(['icn1']);
+  });
 });
 
 describe('stale-dist regression: public build-first vs internal :workspace scripts', () => {

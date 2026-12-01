@@ -473,16 +473,16 @@ describe('createKmaLocationCurrentHourlyOverviewService — construction', () =>
 });
 
 // ---------------------------------------------------------------------------
-// Hourly LOCATION failure — current/assembler never run.
+// Hourly LOCATION failure — returned verbatim; the parallel current outcome is dropped.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentHourlyWeatherOverviewForLocation — hourly LOCATION failure', () => {
-  it('returns the exact hourly LOCATION result and never calls current or assembler', async () => {
+  it('returns the exact hourly LOCATION result, dropping the current success and never assembling', async () => {
     const failure = makeHourlyLocationFailure();
     const { service: hourlyService, fetchHourlyWeatherOverviewForLocation } =
       resolvingHourlyService(failure);
     const { service: currentService, fetchCurrentWeatherOverviewForLocation } =
-      neverCurrentService();
+      resolvingCurrentService(makeCurrentOverviewSuccess());
     const { assemble } = spyAssembler();
     const service = createKmaLocationCurrentHourlyOverviewService(
       hourlyService,
@@ -494,13 +494,49 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — hourly LOCATION failu
 
     expect(result).toBe(failure);
     expect(fetchHourlyWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
-    expect(fetchCurrentWeatherOverviewForLocation).not.toHaveBeenCalled();
+    // Current was started alongside hourly, but its result plays no part in the outcome.
+    expect(fetchCurrentWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
     expect(assemble).not.toHaveBeenCalled();
 
     const record = result as Record<string, unknown>;
     expect(Object.keys(record).sort()).toEqual([...LOCATION_KEYS]);
     expect(Object.prototype.hasOwnProperty.call(record, 'overview')).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(record, 'selection')).toBe(false);
+  });
+
+  it('returns the exact hourly LOCATION result even when the parallel current call rejects', async () => {
+    const failure = makeHourlyLocationFailure();
+    const { service: hourlyService } = resolvingHourlyService(failure);
+    const { service: currentService } = createCurrentServiceStub(() =>
+      Promise.reject<KmaLocationCurrentOverviewResult>(new Error('CURRENT_DROPPED_REJECTION')),
+    );
+    const { assemble } = spyAssembler();
+    const service = createKmaLocationCurrentHourlyOverviewService(
+      hourlyService,
+      currentService,
+      assemble,
+    );
+
+    // The dropped rejection must neither replace the hourly result nor surface as unhandled.
+    expect(await service.fetchCurrentHourlyWeatherOverviewForLocation(makeInput())).toBe(failure);
+    expect(assemble).not.toHaveBeenCalled();
+  });
+
+  it('returns the exact hourly LOCATION result even when the parallel current call throws synchronously', async () => {
+    const failure = makeHourlyLocationFailure();
+    const { service: hourlyService } = resolvingHourlyService(failure);
+    const { service: currentService, fetchCurrentWeatherOverviewForLocation } =
+      throwingCurrentService(new Error('CURRENT_DROPPED_SYNC_THROW'));
+    const { assemble } = spyAssembler();
+    const service = createKmaLocationCurrentHourlyOverviewService(
+      hourlyService,
+      currentService,
+      assemble,
+    );
+
+    expect(await service.fetchCurrentHourlyWeatherOverviewForLocation(makeInput())).toBe(failure);
+    expect(fetchCurrentWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
+    expect(assemble).not.toHaveBeenCalled();
   });
 });
 
@@ -509,7 +545,7 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — hourly LOCATION failu
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentHourlyWeatherOverviewForLocation — current success', () => {
-  it('runs hourly then current with a fresh current input, aggregates via the real assembler', async () => {
+  it('runs hourly and current with a fresh current input, aggregates via the real assembler', async () => {
     const hourlyResultFixture = makeHourlyOverviewSuccess();
     const { service: hourlyService, fetchHourlyWeatherOverviewForLocation, calls: hourlyCalls } =
       resolvingHourlyService(hourlyResultFixture);
@@ -540,12 +576,12 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — current success', () 
     expect(hourlyCalls[0].input).toBe(input);
     expect(hourlyCalls[0].options).toBe(options);
 
-    // Current ran exactly once, only after hourly resolved, with a fresh input containing
-    // exactly `{ location }` — the hourly baseline's own parsed location by exact reference.
+    // Current ran exactly once with a fresh input containing exactly `{ location }` — the
+    // caller's location by exact reference, since it starts before hourly has produced anything.
     expect(fetchCurrentWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
     expect(Object.keys(currentCalls[0].input).sort()).toEqual(['location']);
     expect(currentCalls[0].input).not.toBe(input);
-    expect(currentCalls[0].input.location).toBe(hourlyResultFixture.overview.location);
+    expect(currentCalls[0].input.location).toBe(input.location);
     expect(currentCalls[0].options).toBe(options);
 
     // Assembler ran once with the exact hourly/current success references.
@@ -660,11 +696,11 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — hourly no-selection',
 });
 
 // ---------------------------------------------------------------------------
-// Execution order — sequential, not concurrent.
+// Execution order — hourly and current start together; hourly is called first.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentHourlyWeatherOverviewForLocation — execution order', () => {
-  it('runs current only after hourly resolves, never eagerly or in parallel', async () => {
+  it('starts current while hourly is still pending, hourly first, and assembles only after both', async () => {
     const deferred = createDeferred<KmaLocationHourlyOverviewResult>();
     const { service: hourlyService, fetchHourlyWeatherOverviewForLocation } =
       createHourlyServiceStub(() => deferred.promise);
@@ -679,17 +715,54 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — execution order', () 
 
     const resultPromise = service.fetchCurrentHourlyWeatherOverviewForLocation(makeInput());
 
-    // Before hourly resolves: hourly ran once, current and assembler have not run at all.
+    // Before hourly resolves: both calls are already running, hourly having been called first, and
+    // the assembler has not run.
     expect(fetchHourlyWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
-    expect(fetchCurrentWeatherOverviewForLocation).not.toHaveBeenCalled();
+    expect(fetchCurrentWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
+    expect(fetchHourlyWeatherOverviewForLocation.mock.invocationCallOrder[0]).toBeLessThan(
+      fetchCurrentWeatherOverviewForLocation.mock.invocationCallOrder[0],
+    );
     expect(assemble).not.toHaveBeenCalled();
 
     deferred.resolve(makeHourlyOverviewSuccess());
     await resultPromise;
 
-    // Only after hourly resolves does current (and then the assembler) run.
+    // Resolving hourly starts no second current call; the assembler runs exactly once.
     expect(fetchCurrentWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
     expect(assemble).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a current call that is still pending after hourly has resolved', async () => {
+    const currentDeferred = createDeferred<KmaLocationCurrentOverviewResult>();
+    const { service: hourlyService } = resolvingHourlyService(makeHourlyOverviewSuccess());
+    const { service: currentService } = createCurrentServiceStub(() => currentDeferred.promise);
+    const { assemble } = spyAssembler();
+    const service = createKmaLocationCurrentHourlyOverviewService(
+      hourlyService,
+      currentService,
+      assemble,
+    );
+
+    let settled = false;
+    const resultPromise = service
+      .fetchCurrentHourlyWeatherOverviewForLocation(makeInput())
+      .then((result) => {
+        settled = true;
+        return result;
+      });
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(settled).toBe(false);
+    expect(assemble).not.toHaveBeenCalled();
+
+    const currentResult = makeCurrentOverviewSuccess();
+    currentDeferred.resolve(currentResult);
+    const result = expectSuccess(await resultPromise);
+
+    expect(assemble).toHaveBeenCalledTimes(1);
+    expect(result.overview.current).toEqual(currentResult.overview.current);
   });
 });
 
@@ -767,13 +840,13 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — error propagation', (
     expect(assemble).not.toHaveBeenCalled();
   });
 
-  it('propagates a hourly rejection as the same reference, running no downstream', async () => {
+  it('propagates a hourly rejection as the same reference, never assembling', async () => {
     const sentinel = new Error('HOURLY_REJECTION_SENTINEL');
     const { service: hourlyService } = createHourlyServiceStub(() =>
       Promise.reject<KmaLocationHourlyOverviewResult>(sentinel),
     );
     const { service: currentService, fetchCurrentWeatherOverviewForLocation } =
-      neverCurrentService();
+      resolvingCurrentService(makeCurrentOverviewSuccess());
     const { assemble } = spyAssembler();
     const service = createKmaLocationCurrentHourlyOverviewService(
       hourlyService,
@@ -785,7 +858,29 @@ describe('fetchCurrentHourlyWeatherOverviewForLocation — error propagation', (
       service.fetchCurrentHourlyWeatherOverviewForLocation(makeInput()),
     ).rejects.toBe(sentinel);
 
-    expect(fetchCurrentWeatherOverviewForLocation).not.toHaveBeenCalled();
+    // Current was started alongside hourly; its result is dropped.
+    expect(fetchCurrentWeatherOverviewForLocation).toHaveBeenCalledTimes(1);
+    expect(assemble).not.toHaveBeenCalled();
+  });
+
+  it('propagates the hourly rejection, not the current one, when both reject', async () => {
+    const hourlySentinel = new Error('HOURLY_REJECTION_SENTINEL');
+    const { service: hourlyService } = createHourlyServiceStub(() =>
+      Promise.reject<KmaLocationHourlyOverviewResult>(hourlySentinel),
+    );
+    const { service: currentService } = createCurrentServiceStub(() =>
+      Promise.reject<KmaLocationCurrentOverviewResult>(new Error('CURRENT_REJECTION_SENTINEL')),
+    );
+    const { assemble } = spyAssembler();
+    const service = createKmaLocationCurrentHourlyOverviewService(
+      hourlyService,
+      currentService,
+      assemble,
+    );
+
+    await expect(
+      service.fetchCurrentHourlyWeatherOverviewForLocation(makeInput()),
+    ).rejects.toBe(hourlySentinel);
     expect(assemble).not.toHaveBeenCalled();
   });
 

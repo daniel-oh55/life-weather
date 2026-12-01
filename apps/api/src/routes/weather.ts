@@ -23,8 +23,14 @@
  *   → server-owned KMA product applied
  *   → injected application service (raw Request AbortSignal forwarded verbatim)
  *   → PR #29 presenter
- *   → WeatherResponseV1 JSON body + HTTP status mapping (200 / 422 / 500)
+ *   → WeatherResponseV1 JSON body + HTTP status mapping (200 / 422 / 500 / 503)
  * ```
+ *
+ * A success overview that carries neither a current observation nor any hourly forecast is not sent
+ * as `200`: with both weather sections missing there is nothing for a client to show, and the cause
+ * is an upstream outage (timeout, quota, invalid key). The route answers `503`
+ * `PROVIDER_UNAVAILABLE` with `retryable: true` instead, so a client keeps what it already has and
+ * offers a retry rather than replacing its screen with empty data.
  *
  * ### Design boundaries
  *
@@ -150,6 +156,16 @@ const INTERNAL_ERROR = {
   code: 'INTERNAL_ERROR',
   message: 'The weather request could not be completed.',
   retryable: false,
+} satisfies WeatherRouteErrorInput;
+
+/**
+ * `503` — the overview has neither a current observation nor any hourly forecast, i.e. every
+ * weather upstream failed for this request. Retrying later can succeed.
+ */
+const PROVIDER_UNAVAILABLE_ERROR = {
+  code: 'PROVIDER_UNAVAILABLE',
+  message: 'Weather data is temporarily unavailable.',
+  retryable: true,
 } satisfies WeatherRouteErrorInput;
 
 /**
@@ -410,6 +426,14 @@ export function createWeatherRoute(dependencies: WeatherRouteDependencies): Hono
         const response = dependencies.presentResponse(result, meta);
 
         if (response.ok) {
+          // Neither weather section could be produced: answer a retryable 503 rather than a 200
+          // whose data a client would render as an empty screen. Air quality alone is not enough.
+          if (response.data.current === null && response.data.hourly.length === 0) {
+            return c.json(
+              createWeatherRouteErrorResponse(meta, PROVIDER_UNAVAILABLE_ERROR),
+              503,
+            );
+          }
           return c.json(response, 200);
         }
 
