@@ -66,6 +66,12 @@ function guardFetch() {
   }) as typeof fetch);
 }
 
+// Every test here resets the module cache and re-imports the entrypoint, which re-evaluates the
+// whole production module graph. That is seconds of work on a loaded machine (the full workspace
+// check runs several packages' suites at once), so these tests get a longer time budget than the
+// 5 s default. Only the budget changes — no assertion depends on timing.
+vi.setConfig({ testTimeout: 20_000 });
+
 describe('apps/api/src/index.ts — production entrypoint', () => {
   it('default-exports a Hono app that serves the unchanged GET /health payload', async () => {
     const fetchSpy = guardFetch();

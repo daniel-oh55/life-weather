@@ -1145,3 +1145,94 @@ describe('ad banner placement', () => {
     expect(banners(render())).toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Today's high / low in the hero — from the daily entry for today, never fabricated.
+// ---------------------------------------------------------------------------
+
+describe('weather hero — today high and low', () => {
+  type Daily = WeatherSuccessResponseV1['data']['daily'];
+
+  function dailyEntry(date: string, minimum: number | null, maximum: number | null): Daily[number] {
+    return {
+      date,
+      minimumTemperatureCelsius: minimum,
+      maximumTemperatureCelsius: maximum,
+      overall: null,
+      morning: null,
+      afternoon: null,
+      sunriseAt: null,
+      sunsetAt: null,
+    };
+  }
+
+  /** A SUCCESS snapshot with a current observation, the given daily list and response time. */
+  function snapshotWithDaily(daily: Daily, generatedAt = '2026-07-15T09:00:00Z') {
+    const base = successSnapshot({ current: syntheticCurrent() });
+    return {
+      ...base,
+      data: {
+        ...base.data,
+        meta: { ...base.data.meta, generatedAt },
+        data: {
+          ...base.data.data,
+          daily,
+          missingSections: base.data.data.missingSections.filter(
+            (section) => section !== 'DAILY' || daily.length === 0,
+          ),
+        },
+      },
+    };
+  }
+
+  async function renderWith(snapshot: unknown) {
+    mockStoredEnvelope('a');
+    useMobileWeatherQueryMock.mockReturnValue(snapshot);
+    const render = await loadScreen();
+    await hydrateAndInitialize();
+    return render();
+  }
+
+  it('shows the high and low of the daily entry dated today', async () => {
+    const element = await renderWith(
+      snapshotWithDaily([dailyEntry('2026-07-15', 11, 30), dailyEntry('2026-07-16', 14, 27)]),
+    );
+
+    expect(texts(element)).toContain('최고 30° · 최저 11°');
+    expect(texts(element)).not.toContain('최고 27° · 최저 14°');
+  });
+
+  it('decides "today" in the saved location timezone, not UTC', async () => {
+    // 16:00Z on the 15th is already 01:00 on the 16th in Asia/Seoul.
+    const element = await renderWith(
+      snapshotWithDaily(
+        [dailyEntry('2026-07-15', 11, 30), dailyEntry('2026-07-16', 14, 27)],
+        '2026-07-15T16:00:00Z',
+      ),
+    );
+
+    expect(texts(element)).toContain('최고 27° · 최저 14°');
+    expect(texts(element)).not.toContain('최고 30° · 최저 11°');
+  });
+
+  it('shows nothing when the response has no daily entry for today', async () => {
+    const element = await renderWith(snapshotWithDaily([dailyEntry('2026-07-16', 14, 27)]));
+
+    expect(texts(element).some((text) => text.includes('최고') || text.includes('최저'))).toBe(false);
+  });
+
+  it('shows nothing when daily is empty', async () => {
+    const element = await renderWith(snapshotWithDaily([]));
+
+    expect(texts(element).some((text) => text.includes('최고') || text.includes('최저'))).toBe(false);
+  });
+
+  it('shows only the temperature the entry has, and keeps a zero or negative value', async () => {
+    expect(texts(await renderWith(snapshotWithDaily([dailyEntry('2026-07-15', null, 30)])))).toContain(
+      '최고 30°',
+    );
+    expect(texts(await renderWith(snapshotWithDaily([dailyEntry('2026-07-15', -3, 0)])))).toContain(
+      '최고 0° · 최저 -3°',
+    );
+  });
+});

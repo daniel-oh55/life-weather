@@ -140,7 +140,7 @@ sources             = hourly baseline의 sources만
 | field | 값 |
 | --- | --- |
 | `location` | hourly baseline location |
-| `current` | current overview의 `current` |
+| `current` | current overview의 `current` (맑은 날 하늘 상태만 아래 규칙으로 채움) |
 | `hourly` | hourly baseline `hourly` |
 | `daily` | hourly baseline `daily` |
 | `airQuality` | hourly baseline `airQuality` |
@@ -148,9 +148,23 @@ sources             = hourly baseline의 sources만
 | `missingSections` | hourly baseline `missingSections`에서 `CURRENT`만 제거 |
 | `sources` | current overview sources **다음** hourly baseline sources |
 
+### 비가 오지 않을 때의 현재 하늘 상태
+
+초단기실황에는 강수 형태만 있고 하늘 상태가 없습니다. 그래서 비나 눈이 오지 않는 관측은
+`condition: 'UNKNOWN'`으로 들어오고, 맑거나 흐린 날에는 항상 그렇습니다. 이 assembler는 두 섹션을 함께
+받으므로 그 빈칸을 시간별 예보로 채웁니다. 아래를 모두 만족할 때만 `condition`을 바꿉니다.
+
+- 현재 `condition`이 `UNKNOWN`
+- 지난 1시간 강수량이 `null`이거나 `0` (실제로 비가 측정됐으면 채우지 않음)
+- `observedAt`에 가장 가까운 예보 칸이 90분 이내
+- 그 칸의 `condition`이 하늘 상태(`CLEAR`, `PARTLY_CLOUDY`, `CLOUDY`)
+
+가장 가까운 칸이 비·눈 예보이거나 가까운 칸이 없으면 추측하지 않고 `UNKNOWN`으로 둡니다. 관측에서
+이미 판정된 강수 상태(`RAIN` 등)는 예보로 덮어쓰지 않으며, `condition` 외의 관측값은 바꾸지 않습니다.
+
 다음은 절대 하지 않습니다.
 
-- `CurrentWeather`/`HourlyForecast`를 재계산
+- `condition` 외의 `CurrentWeather` 값이나 `HourlyForecast`를 재계산
 - `SourceMetadata`를 재조립하거나 값을 다시 계산
 - timestamp를 재포맷
 - `sourceId`를 추론

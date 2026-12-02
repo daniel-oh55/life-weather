@@ -59,10 +59,18 @@
  * execution trace directly. See `docs/kma-location-hourly-overview-composition.md`.
  */
 
-import type { KmaProviderConfigError } from '../providers/kma/index.js';
+import { convertKmaLatitudeLongitudeToGrid } from '@life-weather/weather-core';
+
 import {
+  createKmaForecastProviderFromEnv,
+  type KmaProviderConfigError,
+} from '../providers/kma/index.js';
+import {
+  createKmaDayAnchorHourlyFetcher,
+  createKmaHourlyForecastService,
   createKmaLiveSelectedHourlySourceMetadataResolver,
   createKmaLocationHourlyOverviewService,
+  type KmaForecastRequestClock,
   type KmaLocationHourlyOverviewService,
 } from '../services/index.js';
 import {
@@ -70,6 +78,7 @@ import {
   type KmaLocationHourlyFallbackCompositionDependencies,
 } from './kma-location-hourly-fallback.js';
 import { createKmaSystemClock } from './system-clock.js';
+import { protectKmaDayAnchorForecastProvider } from './upstream-call-policies.js';
 
 /**
  * The dependencies a caller may override for the composed location hourly-overview pipeline. A
@@ -80,9 +89,17 @@ import { createKmaSystemClock } from './system-clock.js';
  * unchanged; when `clock` is supplied it is *also* the resolver's clock (the same reference), and
  * when omitted the resolver gets a fresh production system clock. The PR #22 selector and PR #23
  * assembler are fixed production choices inside the PR #24 service and are not injectable here.
+ *
+ * `dayAnchorClock` is this root's one addition. When supplied, the service also fetches the
+ * issuance that covers the whole current KST day (see `../services/kma-day-anchor-hourly.ts`) so
+ * `daily` can include today, and this clock alone decides which day "today" is. It is a separate
+ * clock on purpose: it costs one more upstream forecast request per call, so it is opt-in, and it
+ * must not consume reads from the request-plan `clock`. Omitted by default.
  */
 export type KmaLocationHourlyOverviewCompositionDependencies =
-  KmaLocationHourlyFallbackCompositionDependencies;
+  KmaLocationHourlyFallbackCompositionDependencies & {
+    readonly dayAnchorClock?: KmaForecastRequestClock;
+  };
 
 /**
  * The outcome of composing the location hourly-overview pipeline. On success it exposes **only** the
@@ -166,9 +183,51 @@ export function createKmaLocationHourlyOverviewCompositionFromEnv(
   // selector and PR #23 assembler stay the service's fixed production defaults — not passed in.
   const sourceMetadataResolver =
     createKmaLiveSelectedHourlySourceMetadataResolver(sourceMetadataClock);
+
+  const dayAnchorClock = dependencies?.dayAnchorClock;
+  if (dayAnchorClock === undefined) {
+    const service = createKmaLocationHourlyOverviewService(
+      fallbackComposition.facade,
+      sourceMetadataResolver,
+    );
+
+    // Step 5: expose only the live application service — the internal graph stays encapsulated.
+    return {
+      ok: true,
+      service,
+    };
+  }
+
+  // Step 4b (opt-in): a second forecast provider dedicated to the day-anchor issuance. It is built
+  // from the same environment, so a configuration failure here is the same failure step 1 would
+  // have reported. With an upstream runtime it gets its own day-long cache.
+  const dayAnchorProviderResult = createKmaForecastProviderFromEnv(
+    env,
+    dependencies?.fetchImpl === undefined ? undefined : { fetchImpl: dependencies.fetchImpl },
+  );
+  if (!dayAnchorProviderResult.ok) {
+    return {
+      ok: false,
+      error: dayAnchorProviderResult.error,
+    };
+  }
+  const upstreamRuntime = dependencies?.upstreamRuntime;
+  const dayAnchorFetcher = createKmaDayAnchorHourlyFetcher(
+    dayAnchorClock,
+    convertKmaLatitudeLongitudeToGrid,
+    createKmaHourlyForecastService(
+      upstreamRuntime === undefined
+        ? dayAnchorProviderResult.provider
+        : protectKmaDayAnchorForecastProvider(dayAnchorProviderResult.provider, upstreamRuntime),
+    ),
+  );
+
   const service = createKmaLocationHourlyOverviewService(
     fallbackComposition.facade,
     sourceMetadataResolver,
+    undefined,
+    undefined,
+    dayAnchorFetcher,
   );
 
   // Step 5: expose only the live application service — the internal graph stays encapsulated.

@@ -1,5 +1,31 @@
 # AirKorea Location Current Air-Quality Application Service
 
+> **2026-12-02 변경: TM 좌표는 더 이상 조회하지 않고 위치에서 직접 계산합니다.**
+>
+> 아래 본문은 PR #85 당시의 설계 기록이며, "행정구역명 → TM 좌표" 단계와 그에 딸린 정책
+> (`adminArea1`/`adminArea3` 필수, 정확한 이름 일치, `UNSUPPORTED_ADMINISTRATIVE_LEVEL`,
+> `TM_COORDINATE_NOT_FOUND`, `AMBIGUOUS_TM_COORDINATE`, `TM_COORDINATE_PROVIDER` 단계, 최대 3회
+> 호출)은 **현재 코드에 없습니다.**
+>
+> 현재 흐름: 위치 검증 → 위도·경도를 에어코리아 TM 좌표로 계산
+> (`apps/api/src/services/airkorea-tm-projection.ts`) → 근접측정소 조회 → 가장 가까운 측정소 선택 →
+> 실시간 측정정보 조회 → 정규화. 외부 호출은 최대 2회입니다.
+>
+> 바꾼 이유(실제 호출로 확인): 에어코리아의 TM 좌표 조회는 법정동 이름을 쓰는데 지역 목록은 행정동
+> 이름을 써서 대부분 일치하지 않았습니다. 숫자가 없는 동 이름 150곳 중 66곳만 일치했고, 서울 동
+> 40곳 중에서는 6곳만 일치했습니다. 이름이 바뀐 도(`강원특별자치도` 등)와 동이 없는 구·시 단위
+> 지역은 전부 실패했습니다. 그 지역들은 대기질이 조용히 빠져 있었습니다.
+>
+> 좌표 체계(실제 호출로 확인): 횡축 메르카토르, 위도 원점 38°, 경도 원점 127°00′10.405″
+> (보정된 중부원점), 축척 1, 가산값 동 200,000m·북 500,000m, WGS84 위도·경도를 기준계 변환 없이
+> 사용. 서울 중구 측정소의 공개 위치를 이렇게 변환한 지점에서 근접측정소를 조회하면 그 측정소가
+> 0km로, 동서남북 100m 지점에서는 0.1km로 돌아옵니다. 경도 원점 127° 기준(EPSG:5181)으로는
+> 0.3km, 기준계 변환을 포함한 EPSG:5174로는 0.4km가 나왔습니다.
+>
+> 승인 범위 메모: 이 계정의 측정소정보 서비스 키로는 `getMsrstnList`(측정소 목록)가
+> `SERVICE_KEY_IS_NOT_REGISTERED_ERROR`로 거부됩니다. `getNearbyMsrstnList`,
+> `getTMStdrCrdnt`, 대기오염정보의 `getMsrstnAcctoRltmMesureDnsty`는 정상입니다.
+
 이 문서는 이미 검증된 `WeatherLocation`을 세 AirKorea provider boundary — PR #84
 (행정구역명 → TM 좌표), PR #83(TM 좌표 → 근접측정소), PR #82(측정소명 → 실시간
 측정정보 + 기존 정규화) — 를 순서대로 연결해 공유 contract `CurrentAirQuality`를

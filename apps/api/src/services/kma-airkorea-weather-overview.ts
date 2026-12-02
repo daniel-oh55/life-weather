@@ -39,7 +39,7 @@
  * ### AirKorea failure degradation policy
  *
  * If AirKorea **resolves** with `ok: false` for any of its existing stages (`LOCATION`,
- * `TM_COORDINATE_PROVIDER`, `NEARBY_STATION_PROVIDER`, `CURRENT_PROVIDER`, `NORMALIZATION`), that
+ * `NEARBY_STATION_PROVIDER`, `CURRENT_PROVIDER`, `NORMALIZATION`), that
  * failure is **not** returned and its stage is never inspected to choose different behavior — the
  * overlay is called with `airQuality: null`, so the combined overview expresses AirKorea
  * unavailability through `airQuality.current: null` and `AIR_QUALITY_CURRENT` in `missingSections`,

@@ -161,11 +161,18 @@ export function createProductionWeatherRouteDependencies(
   // caller's serviceKey/airKoreaServiceKey are fed in as KMA_SERVICE_KEY/AIRKOREA_SERVICE_KEY, and the
   // fetch/clock seams are forwarded unchanged (both undefined in production, so the graph keeps its
   // native fetch and system clock defaults).
+  // The response clock. Default: the real system clock. Besides stamping `meta.generatedAt` (below) it
+  // decides which KST day is "today" for the daily section's day-anchor issuance.
+  const now = options.now ?? (() => new Date());
+
   const compositionDependencies: KmaAirKoreaWeatherOverviewCompositionDependencies = {
     fetchImpl: options.fetchImpl,
     clock: options.clock,
-    // The production route always protects its five upstream calls with the in-memory cache.
+    // The production route always protects its upstream calls with the in-memory cache.
     upstreamRuntime: options.upstreamRuntime ?? createProductionUpstreamCallRuntime(),
+    // The production route includes today in `daily`: one extra forecast request per call for the
+    // issuance that covers the whole current day (cached for the day per grid cell).
+    dayAnchorClock: { nowEpochMilliseconds: () => now().getTime() },
   };
   const composition = createKmaAirKoreaWeatherOverviewCompositionFromEnv(
     { KMA_SERVICE_KEY: options.serviceKey, AIRKOREA_SERVICE_KEY: options.airKoreaServiceKey },
@@ -193,9 +200,8 @@ export function createProductionWeatherRouteDependencies(
   const executeOverview: WeatherRouteExecuteOverview = (input, signal) =>
     service.fetchCurrentHourlyWeatherOverviewForLocation(input, { signal });
 
-  // The response `meta` clock and `requestId` factory. Defaults are the real system clock and Web Crypto
-  // UUID generator; both are called only inside `createMeta`, once per request.
-  const now = options.now ?? (() => new Date());
+  // The `requestId` factory. Default: the Web Crypto UUID generator, called only inside `createMeta`,
+  // once per request.
   const createRequestId =
     options.createRequestId ?? (() => globalThis.crypto.randomUUID());
 

@@ -54,12 +54,16 @@ A `{ ok: true, selection, overview }` result becomes a `WeatherSuccessResponseV1
 {
   ok: true,
   meta: { contractVersion: CONTRACT_VERSION, generatedAt: meta.generatedAt, requestId: meta.requestId },
-  data: result.overview,
+  data: { ...result.overview, hourly: /* elapsed slots dropped */ },
 }
 ```
 
 - `result.overview` is the **only** data source. `result.selection` is neither read nor used to decide
   anything.
+- Hourly slots that started an hour or more before `meta.generatedAt` are dropped, because one forecast
+  issuance stays in use for hours and its first slots fall into the past. The slot for the hour in
+  progress is kept (at 14:40 the list starts with the 14:00 slot). `daily`, `missingSections` and
+  `sources` are passed through unchanged.
 - Neither `result` nor `meta` is spread; every field is copied explicitly into a fresh object.
 - `contractVersion` always comes from `CONTRACT_VERSION` — never from the caller.
 

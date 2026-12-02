@@ -13,7 +13,10 @@ import { KmaForecastProduct } from '@life-weather/weather-core';
 
 import { createApiApp } from '../api-app.js';
 import { createWeatherRoute } from '../routes/index.js';
-import type { KmaForecastRequestClock } from '../services/index.js';
+import {
+  projectLatitudeLongitudeToAirKoreaTm,
+  type KmaForecastRequestClock,
+} from '../services/index.js';
 import {
   createProductionWeatherRouteDependencies,
   KMA_SERVICE_KEY_REQUIRED_MESSAGE,
@@ -99,7 +102,7 @@ const CURRENT_SOURCE_ID = 'kma-ultra-short-current-observation';
 const AIRKOREA_SOURCE_ID = 'airkorea-current-air-quality';
 
 /** The injected response-`meta` clock instant (distinct from the KMA data clock) and its ISO string. */
-const META_GENERATED_AT_ISO = '2026-07-24T05:05:00.000Z';
+const META_GENERATED_AT_ISO = '2026-07-21T20:16:00.000Z';
 
 /** Internal keys that must never appear at any depth of a serialized `/weather` response. */
 const FORBIDDEN_KEYS = [
@@ -243,6 +246,81 @@ function neverCalledFetch() {
 }
 
 /**
+ * The day-anchor request the production route issues so `daily` can include today: the short forecast
+ * published at 23:00 KST on the previous day (see `../services/kma-day-anchor-hourly.ts`). No
+ * scenario in this file has a primary or fallback issuance at 23:00, so the base time identifies it.
+ */
+/** Any AirKorea request (측정소정보 or 대기오염정보). */
+function isAirKoreaRequest(url: URL): boolean {
+  return url.pathname.includes('/B552584/');
+}
+
+/**
+ * The default AirKorea answer of the KMA-only dispatcher: unavailable. Every Korean location now
+ * reaches AirKorea (its TM coordinates are projected locally), so tests that are about the KMA
+ * sections keep exactly the "air quality missing" overview they were written for.
+ */
+function airKoreaUnavailableResponse(): Response {
+  return new Response('upstream unavailable', { status: 503 });
+}
+
+function isDayAnchorRequest(url: URL): boolean {
+  return url.pathname.endsWith('/getVilageFcst') && url.searchParams.get('base_time') === '2300';
+}
+
+/** `YYYYMMDD` of the day after `baseDate`. */
+function nextCompactDate(baseDate: string): string {
+  const next = new Date(
+    Date.UTC(
+      Number(baseDate.slice(0, 4)),
+      Number(baseDate.slice(4, 6)) - 1,
+      Number(baseDate.slice(6, 8)) + 1,
+    ),
+  );
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${next.getUTCFullYear()}${pad(next.getUTCMonth() + 1)}${pad(next.getUTCDate())}`;
+}
+
+/**
+ * Complete SHORT slots for the given clock hours of the day a day-anchor issuance covers, echoing
+ * the request's own issuance date and grid so the provider accepts them. `temperatureOf` sets
+ * `TMP` per hour; every other category is the shared constant.
+ */
+function dayAnchorItems(
+  url: URL,
+  hours: readonly number[],
+  temperatureOf: (hour: number) => string = () => '20.0',
+): RawItem[] {
+  const baseDate = url.searchParams.get('base_date') ?? '';
+  const fcstDate = nextCompactDate(baseDate);
+  const items: RawItem[] = [];
+  for (const hour of hours) {
+    for (const { category, fcstValue } of SHORT_SLOT_CATEGORY_VALUES) {
+      items.push({
+        baseDate,
+        baseTime: '2300',
+        category,
+        fcstDate,
+        fcstTime: `${hour < 10 ? `0${hour}` : hour}00`,
+        fcstValue: category === 'TMP' ? temperatureOf(hour) : fcstValue,
+        nx: Number(url.searchParams.get('nx')),
+        ny: Number(url.searchParams.get('ny')),
+      });
+    }
+  }
+  return items;
+}
+
+/**
+ * The default day-anchor answer: a single valid 00:00 slot. One extra hour can never complete a
+ * calendar day, so tests that are not about "today" behave exactly as they did before the request
+ * existed.
+ */
+function defaultDayAnchorResponse(url: URL): Response {
+  return jsonOk(successBody(dayAnchorItems(url, [0])));
+}
+
+/**
  * A fresh in-memory `fetch` that dispatches between the hourly `getVilageFcst` endpoint and the current
  * `getUltraSrtNcst` endpoint by inspecting the request URL path, recording every call (in invocation
  * order, across both endpoints) and returning a fresh `Response` per call from the matching handler. Each
@@ -252,12 +330,28 @@ function neverCalledFetch() {
 function dispatchFetch(handlers: {
   readonly vilageFcst: (callIndex: number) => Response;
   readonly ultraSrtNcst: (callIndex: number) => Response;
+  readonly dayAnchor?: (url: URL) => Response;
+  readonly airKorea?: (url: URL) => Response;
 }) {
   const calls: FetchRecord[] = [];
+  const dayAnchorCalls: FetchRecord[] = [];
+  const airKoreaCalls: FetchRecord[] = [];
   let vilageFcstCallCount = 0;
   let ultraSrtNcstCallCount = 0;
   const fetchImpl = ((url: unknown, init?: RequestInit) => {
     const requestUrl = url as URL;
+    // The day-anchor request is answered on its own channel: it is neither recorded in `calls` nor
+    // counted as a `vilageFcst` call, so those keep describing the primary/fallback requests.
+    if (isDayAnchorRequest(requestUrl)) {
+      dayAnchorCalls.push({ url: requestUrl, init });
+      return Promise.resolve((handlers.dayAnchor ?? defaultDayAnchorResponse)(requestUrl));
+    }
+    // AirKorea likewise: this dispatcher is for the KMA sections, so AirKorea requests are recorded
+    // separately and answered as unavailable by default.
+    if (isAirKoreaRequest(requestUrl)) {
+      airKoreaCalls.push({ url: requestUrl, init });
+      return Promise.resolve((handlers.airKorea ?? airKoreaUnavailableResponse)(requestUrl));
+    }
     calls.push({ url: requestUrl, init });
     if (requestUrl.pathname.endsWith('/getVilageFcst')) {
       const index = vilageFcstCallCount;
@@ -277,33 +371,12 @@ function dispatchFetch(handlers: {
     }
     throw new Error(`test setup: unexpected fetch path ${requestUrl.pathname}`);
   }) as unknown as typeof fetch;
-  return { fetchImpl, calls };
+  return { fetchImpl, calls, dayAnchorCalls, airKoreaCalls };
 }
 
 // ---------------------------------------------------------------------------
 // AirKorea raw fixtures (mirrors kma-airkorea-weather-overview.test.ts's already-verified fixtures).
 // ---------------------------------------------------------------------------
-
-function tmCoordinateSuccessBody(items: readonly Record<string, unknown>[]): string {
-  return JSON.stringify({
-    response: {
-      header: { resultCode: '00', resultMsg: 'NORMAL_CODE' },
-      body: { numOfRows: 100, pageNo: 1, totalCount: items.length, items },
-    },
-  });
-}
-
-/** A TM-coordinate candidate matching {@link makeLeafLocation}'s adminArea1/2/3 exactly. */
-function tmCoordinateItem(overrides: Record<string, unknown> = {}) {
-  return {
-    sidoName: '서울특별시',
-    sggName: '종로구',
-    umdName: '혜화동',
-    tmX: '200089.126044',
-    tmY: '453946.42329',
-    ...overrides,
-  };
-}
 
 function nearbyStationSuccessBody(items: readonly Record<string, unknown>[]): string {
   return JSON.stringify({
@@ -353,15 +426,21 @@ function currentAirQualityItem(overrides: Record<string, unknown> = {}) {
 function dispatchFetchWithAirKorea(handlers: {
   readonly vilageFcst: (callIndex: number) => Response;
   readonly ultraSrtNcst: (callIndex: number) => Response;
-  readonly tmCoordinate: () => Response;
   readonly nearbyStation: () => Response;
   readonly currentAirQuality: () => Response;
+  readonly dayAnchor?: (url: URL) => Response;
 }) {
   const calls: FetchRecord[] = [];
+  const dayAnchorCalls: FetchRecord[] = [];
   let vilageFcstCallCount = 0;
   let ultraSrtNcstCallCount = 0;
   const fetchImpl = ((url: unknown, init?: RequestInit) => {
     const requestUrl = url as URL;
+    // Same separate day-anchor channel as dispatchFetch above.
+    if (isDayAnchorRequest(requestUrl)) {
+      dayAnchorCalls.push({ url: requestUrl, init });
+      return Promise.resolve((handlers.dayAnchor ?? defaultDayAnchorResponse)(requestUrl));
+    }
     calls.push({ url: requestUrl, init });
     if (requestUrl.pathname.endsWith('/getVilageFcst')) {
       const index = vilageFcstCallCount;
@@ -380,7 +459,7 @@ function dispatchFetchWithAirKorea(handlers: {
       });
     }
     if (requestUrl.pathname.endsWith('/getTMStdrCrdnt')) {
-      return Promise.resolve(handlers.tmCoordinate());
+      throw new Error('test setup: getTMStdrCrdnt must not be requested — TM coordinates are projected locally');
     }
     if (requestUrl.pathname.endsWith('/getNearbyMsrstnList')) {
       return Promise.resolve(handlers.nearbyStation());
@@ -390,7 +469,7 @@ function dispatchFetchWithAirKorea(handlers: {
     }
     throw new Error(`test setup: unexpected fetch path ${requestUrl.pathname}`);
   }) as unknown as typeof fetch;
-  return { fetchImpl, calls };
+  return { fetchImpl, calls, dayAnchorCalls };
 }
 
 interface RawItem {
@@ -570,10 +649,25 @@ function expectNoLeakage(value: unknown, ...extra: readonly string[]): void {
   }
 }
 
+/**
+ * An upstream runtime that keeps the real cache clock but discards failure lines, so tests whose
+ * fake upstream is deliberately unavailable do not print a warning each.
+ */
+const QUIET_UPSTREAM_RUNTIME = {
+  now: (): number => Date.now(),
+  logFailure: (): void => {},
+};
+
 /** Build the full production app for a given set of options. */
 function buildApp(options: ProductionWeatherRouteOptions) {
   return createApiApp({
-    weatherRoute: createWeatherRoute(createProductionWeatherRouteDependencies(options)),
+    weatherRoute: createWeatherRoute(
+      createProductionWeatherRouteDependencies({
+        // Silent unless a test injects its own runtime (or passes `undefined` for the real default).
+        upstreamRuntime: QUIET_UPSTREAM_RUNTIME,
+        ...options,
+      }),
+    ),
   });
 }
 
@@ -950,6 +1044,10 @@ describe('production app integration — POST /weather', () => {
     // their own provenance; missingSections carries neither HOURLY nor CURRENT.
     expect(body.data.hourly).toEqual([EXPECTED_SHORT_FORECAST_AT_0600]);
     expect(body.data.current).not.toBeNull();
+    // The synthetic observation is dry (PTY 0), which on its own normalizes to UNKNOWN. The 06:00
+    // forecast slot, an hour after the 05:00 observation, lends it its sky state.
+    expect(body.data.current?.observedAt).toBe('2026-07-22T05:00:00+09:00');
+    expect(body.data.current?.condition).toBe('CLEAR');
     expect(body.data.missingSections).not.toContain('HOURLY');
     expect(body.data.missingSections).not.toContain('CURRENT');
 
@@ -1023,7 +1121,6 @@ describe('production app integration — POST /weather', () => {
     const { fetchImpl, calls } = dispatchFetchWithAirKorea({
       vilageFcst: () => jsonOk(successBody(completeShortSlotItems('0500'))),
       ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([tmCoordinateItem()])),
       nearbyStation: () => jsonOk(nearbyStationSuccessBody([nearbyStationItem()])),
       currentAirQuality: () => jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
     });
@@ -1052,14 +1149,15 @@ describe('production app integration — POST /weather', () => {
       throw new Error('expected a success response');
     }
 
-    // Exactly five upstream calls: hourly, current, then the three AirKorea operations.
-    expect(calls).toHaveLength(5);
-    const tmUrl = calls[2].url as URL;
-    const nearbyUrl = calls[3].url as URL;
-    const currentAqUrl = calls[4].url as URL;
-    expect(tmUrl.pathname.endsWith('/getTMStdrCrdnt')).toBe(true);
-    expect(nearbyUrl.pathname.endsWith('/getNearbyMsrstnList')).toBe(true);
-    expect(currentAqUrl.pathname.endsWith('/getMsrstnAcctoRltmMesureDnsty')).toBe(true);
+    // Exactly four upstream calls: hourly, current, and the two AirKorea operations (nearby
+    // station, then measurement). No TM-coordinate request: the position is projected locally.
+    expect(calls).toHaveLength(4);
+    const paths = calls.map((call) => (call.url as URL).pathname.split('/').pop());
+    expect(paths).toContain('getNearbyMsrstnList');
+    expect(paths).toContain('getMsrstnAcctoRltmMesureDnsty');
+    expect(paths.indexOf('getNearbyMsrstnList')).toBeLessThan(
+      paths.indexOf('getMsrstnAcctoRltmMesureDnsty'),
+    );
 
     // The KMA baseline is unchanged by the AirKorea overlay — the AQ overlay did not replace it.
     expect(body.data.hourly).toEqual([EXPECTED_SHORT_FORECAST_AT_0600]);
@@ -1155,10 +1253,12 @@ describe('production app integration — POST /weather', () => {
     expect(day.sunriseAt).toBeNull();
     expect(day.sunsetAt).toBeNull();
 
-    // hourly is unaffected: still the full 24 normalized entries, in ascending forecast order.
-    expect(body.data.hourly).toHaveLength(24);
-    expect(body.data.hourly[0].forecastAt).toBe('2026-07-22T00:00:00+09:00');
-    expect(body.data.hourly[23].forecastAt).toBe('2026-07-22T23:00:00+09:00');
+    // The response is generated at 05:16 KST, so the 00:00–04:00 slots have elapsed and are dropped
+    // from the public hourly list: it starts with the hour in progress (05:00) and keeps ascending
+    // forecast order. The daily section above is still derived from all 24 hours.
+    expect(body.data.hourly).toHaveLength(19);
+    expect(body.data.hourly[0].forecastAt).toBe('2026-07-22T05:00:00+09:00');
+    expect(body.data.hourly[18].forecastAt).toBe('2026-07-22T23:00:00+09:00');
     expect(body.data.missingSections).not.toContain('HOURLY');
 
     // Both sections come from the one selected KMA forecast issuance - no fabricated DERIVED source.
@@ -1421,7 +1521,6 @@ describe('production /weather — in-memory upstream cache', () => {
     return {
       vilageFcst: () => jsonOk(successBody(completeShortSlotItems('0500'))),
       ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([tmCoordinateItem()])),
       nearbyStation: () => jsonOk(nearbyStationSuccessBody([nearbyStationItem()])),
       currentAirQuality: () => jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
     };
@@ -1435,16 +1534,17 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
       upstreamRuntime,
     });
 
     const first = await postWeather(app, { body: leafRequestBody() });
     expect(first.status).toBe(200);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(4);
 
     const second = await postWeather(app, { body: leafRequestBody() });
     expect(second.status).toBe(200);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(4);
 
     const firstBody = (await first.json()) as WeatherResponseV1;
     const secondBody = (await second.json()) as WeatherResponseV1;
@@ -1466,6 +1566,7 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
       upstreamRuntime,
     });
 
@@ -1477,7 +1578,6 @@ describe('production /weather — in-memory upstream cache', () => {
     expect(countByPath(calls)).toEqual({
       getVilageFcst: 1,
       getUltraSrtNcst: 1,
-      getTMStdrCrdnt: 1,
       getNearbyMsrstnList: 1,
       getMsrstnAcctoRltmMesureDnsty: 2,
     });
@@ -1491,6 +1591,7 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
       upstreamRuntime,
     });
 
@@ -1501,7 +1602,7 @@ describe('production /weather — in-memory upstream cache', () => {
 
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(4);
   });
 
   it('logs an upstream failure without the key or URL, and retries it on the next request', async () => {
@@ -1515,6 +1616,7 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
       upstreamRuntime,
     });
 
@@ -1539,7 +1641,6 @@ describe('production /weather — in-memory upstream cache', () => {
     expect(countByPath(calls)).toEqual({
       getVilageFcst: 1,
       getUltraSrtNcst: 2,
-      getTMStdrCrdnt: 1,
       getNearbyMsrstnList: 1,
       getMsrstnAcctoRltmMesureDnsty: 1,
     });
@@ -1564,6 +1665,7 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl: gatedFetch,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
       upstreamRuntime,
     });
 
@@ -1572,8 +1674,15 @@ describe('production /weather — in-memory upstream cache', () => {
       setTimeout(resolve, 0);
     });
 
-    // With nothing answered yet, all three independent upstream chains are already in flight.
-    expect([...started].sort()).toEqual(['getTMStdrCrdnt', 'getUltraSrtNcst', 'getVilageFcst']);
+    // With nothing answered yet, every independent upstream chain is already in flight: the selected
+    // forecast issuance, the day-anchor issuance (also getVilageFcst), the current observation, and
+    // the first AirKorea step (the nearby-station lookup).
+    expect([...started].sort()).toEqual([
+      'getNearbyMsrstnList',
+      'getUltraSrtNcst',
+      'getVilageFcst',
+      'getVilageFcst',
+    ]);
 
     release();
     const res = await pending;
@@ -1593,6 +1702,7 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
       upstreamRuntime,
     });
 
@@ -1627,6 +1737,9 @@ describe('production /weather — in-memory upstream cache', () => {
       airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
       fetchImpl,
       clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
+      // Explicitly no injected runtime: this test is about the production default.
+      upstreamRuntime: undefined,
     });
 
     await postWeather(app, { body: leafRequestBody() });
@@ -1638,5 +1751,215 @@ describe('production /weather — in-memory upstream cache', () => {
       kind: 'HTTP_ERROR',
       status: 503,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Today in `daily` — the production route also fetches the day-anchor issuance (23:00 KST the
+// previous day) and merges its hours underneath the selected issuance for the daily derivation.
+// ---------------------------------------------------------------------------
+
+describe('production /weather — today in daily via the day-anchor issuance', () => {
+  const ALL_DAY = Array.from({ length: 24 }, (_unused, hour) => hour);
+
+  /**
+   * What the 05:00 issuance really holds for 2026-07-22: the hours still ahead (06:00–23:00), at 22°
+   * except a 30° peak at 14:00.
+   */
+  function selectedIssuanceItems(): RawItem[] {
+    const items: RawItem[] = [];
+    for (let hour = 6; hour < 24; hour += 1) {
+      for (const { category, fcstValue } of SHORT_SLOT_CATEGORY_VALUES) {
+        items.push({
+          baseDate: '20260722',
+          baseTime: '0500',
+          category,
+          fcstDate: '20260722',
+          fcstTime: `${hour < 10 ? `0${hour}` : hour}00`,
+          fcstValue: category === 'TMP' ? (hour === 14 ? '30.0' : '22.0') : fcstValue,
+          nx: 60,
+          ny: 127,
+        });
+      }
+    }
+    return items;
+  }
+
+  /** The previous night's forecast for the whole day: 20°, a 11° dip at 03:00, a 35° peak at 14:00. */
+  function wholeDayAnchor(url: URL): Response {
+    return jsonOk(
+      successBody(
+        dayAnchorItems(url, ALL_DAY, (hour) =>
+          hour === 3 ? '11.0' : hour === 14 ? '35.0' : '20.0',
+        ),
+      ),
+    );
+  }
+
+  function buildDailyApp(
+    fetchImpl: typeof fetch,
+    extra: Partial<ProductionWeatherRouteOptions> = {},
+  ) {
+    return buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
+      ...extra,
+    });
+  }
+
+  it('requests the previous day 23:00 issuance on the same grid and publishes today in daily', async () => {
+    const { fetchImpl, calls, dayAnchorCalls } = dispatchFetch({
+      vilageFcst: () => jsonOk(successBody(selectedIssuanceItems())),
+      ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
+      dayAnchor: wholeDayAnchor,
+    });
+
+    const res = await postWeather(buildDailyApp(fetchImpl), { body: requestBody() });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as WeatherResponseV1;
+    expect(weatherSuccessResponseV1.safeParse(body).success).toBe(true);
+    if (!body.ok) {
+      throw new Error('expected a success response');
+    }
+
+    // One day-anchor request, besides the unchanged primary forecast and current-observation calls.
+    expect(calls).toHaveLength(2);
+    expect(dayAnchorCalls).toHaveLength(1);
+    const anchorUrl = dayAnchorCalls[0]!.url as URL;
+    expect(anchorUrl.searchParams.get('base_date')).toBe('20260721');
+    expect(anchorUrl.searchParams.get('base_time')).toBe('2300');
+    expect(anchorUrl.searchParams.get('nx')).toBe('60');
+    expect(anchorUrl.searchParams.get('ny')).toBe('127');
+
+    // Today is published. Its minimum is an hour only the earlier issuance still has (03:00 → 11°);
+    // its maximum is the newer issuance's 14:00 value (30°), not the 35° the earlier one forecast.
+    expect(body.data.daily).toHaveLength(1);
+    expect(body.data.daily[0]!.date).toBe('2026-07-22');
+    expect(body.data.daily[0]!.minimumTemperatureCelsius).toBe(11);
+    expect(body.data.daily[0]!.maximumTemperatureCelsius).toBe(30);
+    expect(body.data.missingSections).not.toContain('DAILY');
+
+    // The hourly list is only the selected issuance's hours — no elapsed hour was added to it.
+    expect(body.data.hourly).toHaveLength(18);
+    expect(body.data.hourly[0]!.forecastAt).toBe('2026-07-22T06:00:00+09:00');
+
+    // Still exactly the two KMA sources; the day-anchor issuance adds none.
+    expect(body.data.sources.map((source) => source.sourceId).sort()).toEqual(
+      [CURRENT_SOURCE_ID, SHORT_SOURCE_ID].sort(),
+    );
+    expectNoForbiddenKeys(body);
+  });
+
+  it('answers a repeated request without asking for the day-anchor issuance again', async () => {
+    const { fetchImpl, dayAnchorCalls } = dispatchFetch({
+      vilageFcst: () => jsonOk(successBody(selectedIssuanceItems())),
+      ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
+      dayAnchor: wholeDayAnchor,
+    });
+    const app = buildDailyApp(fetchImpl, {
+      upstreamRuntime: { now: () => 0, logFailure: () => {} },
+    });
+
+    await postWeather(app, { body: requestBody() });
+    const second = await postWeather(app, { body: requestBody() });
+
+    expect(second.status).toBe(200);
+    expect(dayAnchorCalls).toHaveLength(1);
+  });
+
+  it('leaves only today out, and logs it, when the day-anchor request fails', async () => {
+    const { fetchImpl, dayAnchorCalls } = dispatchFetch({
+      vilageFcst: () => jsonOk(successBody(selectedIssuanceItems())),
+      ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
+      dayAnchor: () => new Response('upstream unavailable', { status: 503 }),
+    });
+    const logs: UpstreamFailureLogEntry[] = [];
+    const app = buildDailyApp(fetchImpl, {
+      upstreamRuntime: { now: () => 0, logFailure: (entry) => logs.push(entry) },
+    });
+
+    const res = await postWeather(app, { body: requestBody() });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as WeatherResponseV1;
+    if (!body.ok) {
+      throw new Error('expected a success response');
+    }
+    expect(dayAnchorCalls).toHaveLength(1);
+    expect(body.data.hourly).toHaveLength(18);
+    expect(body.data.current).not.toBeNull();
+    expect(body.data.daily).toEqual([]);
+    expect(body.data.missingSections).toContain('DAILY');
+    expect(logs.filter((entry) => entry.upstream === 'kma_forecast_day_anchor')).toEqual([
+      {
+        event: 'upstream_failure',
+        upstream: 'kma_forecast_day_anchor',
+        kind: 'HTTP_ERROR',
+        status: 503,
+      },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Air quality for every level of location — TM coordinates are projected from the position, so a
+// district-level location (no dong) is served like any other.
+// ---------------------------------------------------------------------------
+
+describe('production /weather — air quality for a district-level location', () => {
+  it('requests the nearest station at the projected position and returns its measurement', async () => {
+    const districtLocation = makeLocation();
+    // The default request location has no dong: it used to be rejected before any AirKorea request.
+    expect(districtLocation.adminArea3).toBeNull();
+
+    const { fetchImpl, calls, airKoreaCalls } = dispatchFetch({
+      vilageFcst: () => jsonOk(successBody(completeShortSlotItems('0500'))),
+      ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
+      airKorea: (url) =>
+        url.pathname.endsWith('/getNearbyMsrstnList')
+          ? jsonOk(nearbyStationSuccessBody([nearbyStationItem()]))
+          : jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
+    });
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock: fixedClock(CLOCK_AT_0510_KST_20260722).clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
+    });
+
+    const res = await postWeather(app, { body: requestBody() });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as WeatherResponseV1;
+    expect(weatherSuccessResponseV1.safeParse(body).success).toBe(true);
+    if (!body.ok) {
+      throw new Error('expected a success response');
+    }
+
+    // The two KMA requests are unchanged; AirKorea is asked exactly twice, never for TM coordinates.
+    expect(calls).toHaveLength(2);
+    expect(airKoreaCalls.map((call) => (call.url as URL).pathname.split('/').pop())).toEqual([
+      'getNearbyMsrstnList',
+      'getMsrstnAcctoRltmMesureDnsty',
+    ]);
+
+    // The nearby-station request carries the location's own position on AirKorea's TM plane.
+    const nearbyUrl = airKoreaCalls[0]!.url as URL;
+    const expectedTm = projectLatitudeLongitudeToAirKoreaTm({
+      latitude: districtLocation.latitude,
+      longitude: districtLocation.longitude,
+    })!;
+    expect(nearbyUrl.searchParams.get('tmX')).toBe(String(expectedTm.tmX));
+    expect(nearbyUrl.searchParams.get('tmY')).toBe(String(expectedTm.tmY));
+
+    expect(body.data.airQuality.current).not.toBeNull();
+    expect(body.data.airQuality.current!.pm10MicrogramsPerCubicMeter).toBe(73);
+    expect(body.data.missingSections).not.toContain('AIR_QUALITY_CURRENT');
+    expectNoForbiddenKeys(body);
   });
 });

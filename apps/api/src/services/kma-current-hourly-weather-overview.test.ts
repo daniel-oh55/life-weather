@@ -885,3 +885,125 @@ describe('synchronous contract', () => {
     vi.unstubAllGlobals();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Sky state for a dry current observation (condition UNKNOWN) comes from the nearest forecast slot.
+// ---------------------------------------------------------------------------
+
+describe('dry current observation takes its sky state from the nearest hourly forecast slot', () => {
+  const OBSERVED_AT = '2026-08-10T14:00:00+09:00';
+
+  function assembleWith(
+    current: Partial<CurrentWeather>,
+    hourly: readonly HourlyForecast[],
+  ): WeatherOverview {
+    return assembleKmaCurrentHourlyWeatherOverview(
+      makeAggregateInput({
+        hourly: makeHourlyOverviewSuccess({ hourly }),
+        current: makeCurrentOverviewSuccess({
+          current: makeCurrent({ observedAt: OBSERVED_AT, condition: 'UNKNOWN', ...current }),
+        }),
+      }),
+    );
+  }
+
+  it.each(['CLEAR', 'PARTLY_CLOUDY', 'CLOUDY'] as const)(
+    'uses a %s forecast slot at the observation hour',
+    (condition) => {
+      const overview = assembleWith({}, [{ ...makeHourly(OBSERVED_AT), condition }]);
+
+      expect(overview.current?.condition).toBe(condition);
+    },
+  );
+
+  it('changes only the condition, leaving every observed value as measured', () => {
+    const observed = makeCurrent({ observedAt: OBSERVED_AT, condition: 'UNKNOWN' });
+    const overview = assembleKmaCurrentHourlyWeatherOverview(
+      makeAggregateInput({
+        hourly: makeHourlyOverviewSuccess({
+          hourly: [{ ...makeHourly(OBSERVED_AT), condition: 'CLOUDY', temperatureCelsius: -3 }],
+        }),
+        current: makeCurrentOverviewSuccess({ current: observed }),
+      }),
+    );
+
+    expect(overview.current).toEqual({ ...observed, condition: 'CLOUDY' });
+    // The observation handed in is not mutated.
+    expect(observed.condition).toBe('UNKNOWN');
+  });
+
+  it('picks the slot nearest to the observation time, not the first one', () => {
+    const overview = assembleWith({}, [
+      { ...makeHourly('2026-08-10T12:00:00+09:00'), condition: 'CLEAR' },
+      { ...makeHourly('2026-08-10T15:00:00+09:00'), condition: 'CLOUDY' },
+      { ...makeHourly('2026-08-10T16:00:00+09:00'), condition: 'CLEAR' },
+    ]);
+
+    expect(overview.current?.condition).toBe('CLOUDY');
+  });
+
+  it('accepts a slot 90 minutes away and rejects one further than that', () => {
+    const at = (iso: string) => [{ ...makeHourly(iso), condition: 'CLEAR' as const }];
+
+    expect(assembleWith({}, at('2026-08-10T15:30:00+09:00')).current?.condition).toBe('CLEAR');
+    expect(assembleWith({}, at('2026-08-10T15:31:00+09:00')).current?.condition).toBe('UNKNOWN');
+    expect(assembleWith({}, at('2026-08-10T12:29:00+09:00')).current?.condition).toBe('UNKNOWN');
+  });
+
+  it.each(['RAIN', 'SNOW', 'SLEET', 'SHOWER', 'THUNDERSTORM', 'FOG', 'UNKNOWN'] as const)(
+    'keeps UNKNOWN when the nearest slot forecasts %s rather than a sky state',
+    (condition) => {
+      const overview = assembleWith({}, [{ ...makeHourly(OBSERVED_AT), condition }]);
+
+      expect(overview.current?.condition).toBe('UNKNOWN');
+    },
+  );
+
+  it('keeps UNKNOWN when precipitation was measured in the last hour', () => {
+    const overview = assembleWith({ precipitationLastHourMillimeters: 0.5 }, [
+      { ...makeHourly(OBSERVED_AT), condition: 'CLEAR' },
+    ]);
+
+    expect(overview.current?.condition).toBe('UNKNOWN');
+  });
+
+  it('fills when the last-hour precipitation is unknown (null) or zero', () => {
+    const slot = [{ ...makeHourly(OBSERVED_AT), condition: 'CLEAR' as const }];
+
+    expect(
+      assembleWith({ precipitationLastHourMillimeters: null }, slot).current?.condition,
+    ).toBe('CLEAR');
+    expect(assembleWith({ precipitationLastHourMillimeters: 0 }, slot).current?.condition).toBe(
+      'CLEAR',
+    );
+  });
+
+  it('never overrides an observed precipitation condition with the forecast', () => {
+    const overview = assembleKmaCurrentHourlyWeatherOverview(
+      makeAggregateInput({
+        hourly: makeHourlyOverviewSuccess({
+          hourly: [{ ...makeHourly(OBSERVED_AT), condition: 'CLEAR' }],
+        }),
+        current: makeCurrentOverviewSuccess({
+          current: makeCurrent({ observedAt: OBSERVED_AT, condition: 'RAIN' }),
+        }),
+      }),
+    );
+
+    expect(overview.current?.condition).toBe('RAIN');
+  });
+
+  it('keeps UNKNOWN when there is no hourly forecast at all', () => {
+    const overview = assembleKmaCurrentHourlyWeatherOverview(
+      makeAggregateInput({
+        hourly: makeHourlyOverviewSuccess({ noSelection: true }),
+        current: makeCurrentOverviewSuccess({
+          current: makeCurrent({ observedAt: OBSERVED_AT, condition: 'UNKNOWN' }),
+        }),
+      }),
+    );
+
+    expect(overview.hourly).toEqual([]);
+    expect(overview.current?.condition).toBe('UNKNOWN');
+  });
+});

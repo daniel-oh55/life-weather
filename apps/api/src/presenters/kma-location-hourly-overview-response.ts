@@ -26,6 +26,15 @@
  * `overview.sources === []`, `HOURLY` in `overview.missingSections`) is still a success — "no usable
  * hourly data" is a valid public overview, not an API error. It is never promoted to an error response.
  *
+ * ### Elapsed hourly slots are dropped
+ *
+ * One forecast issuance stays in use for hours (and may come from the in-memory upstream cache), so
+ * `overview.hourly` can begin with slots that are already in the past by the time a response is built.
+ * The presenter is the one place that knows the response time (`meta.generatedAt`), so it drops every
+ * hourly slot that started an hour or more before `generatedAt`. The slot for the hour in progress is
+ * kept: at 14:40 the list starts with the 14:00 slot. Nothing else in the overview is changed —
+ * `daily`, `missingSections` and `sources` are passed through as they are.
+ *
  * ### LOCATION failure mapping
  *
  * The internal `{ ok: false, stage: 'LOCATION', error: { kind: 'UNSUPPORTED_LOCATION' } }` failure — a
@@ -48,8 +57,9 @@
  * `contractVersion`, validates `generatedAt` / `requestId`, re-checks the {@link WeatherOverview}
  * invariants, and strips any stray key. A validation failure surfaces as a **synchronous** `ZodError`;
  * the presenter never catches or wraps it. It is a pure, synchronous function: it returns a value (never
- * a `Promise`), reads no clock/`Date`/environment/network/random, generates no `requestId`, logs nothing,
- * mutates neither input, and allocates a fresh wrapper on every call.
+ * a `Promise`), reads no clock/environment/network/random (the only time it uses is the caller's
+ * `generatedAt`), generates no `requestId`, logs nothing, mutates neither input, and allocates a fresh
+ * wrapper on every call.
  *
  * ### What it is not
  *
@@ -67,6 +77,7 @@ import {
   weatherErrorResponseV1,
   weatherSuccessResponseV1,
   type ApiMetaV1,
+  type HourlyForecast,
   type WeatherResponseV1,
 } from '@life-weather/contracts';
 
@@ -105,11 +116,34 @@ type UnsupportedLocationFailure = Extract<
   }
 >;
 
+const ONE_HOUR_MILLISECONDS = 60 * 60 * 1000;
+
+/**
+ * Drop hourly slots that started an hour or more before `generatedAt`, keeping the slot for the hour
+ * in progress and the response order. An unparseable `generatedAt` or `forecastAt` drops nothing: the
+ * contracts schema that runs right after this rejects those values on its own.
+ */
+function dropElapsedHourlyForecasts(
+  hourly: readonly HourlyForecast[],
+  generatedAt: string,
+): readonly HourlyForecast[] {
+  const generatedAtMilliseconds = Date.parse(generatedAt);
+  if (!Number.isFinite(generatedAtMilliseconds)) {
+    return hourly;
+  }
+  const earliestKept = generatedAtMilliseconds - ONE_HOUR_MILLISECONDS;
+  return hourly.filter((slot) => {
+    const forecastAt = Date.parse(slot.forecastAt);
+    return !Number.isFinite(forecastAt) || forecastAt > earliestKept;
+  });
+}
+
 /**
  * Map the PR #24 internal application result to the mobile-facing {@link WeatherResponseV1} body.
  *
  * A success maps to `{ ok: true, meta, data: result.overview }` (the `overview` only — never the
- * `selection`); the `LOCATION`/`UNSUPPORTED_LOCATION` failure maps to a stable error body with code
+ * `selection`), with elapsed hourly slots dropped relative to `meta.generatedAt`; the
+ * `LOCATION`/`UNSUPPORTED_LOCATION` failure maps to a stable error body with code
  * `UNSUPPORTED_LOCATION`. `meta.contractVersion` is always {@link CONTRACT_VERSION}; `generatedAt` and
  * `requestId` come from `meta`. The result is validated with the contracts response schema, so an invalid
  * `generatedAt` / `requestId` / `overview` throws a synchronous `ZodError`. Pure and synchronous — it
@@ -129,7 +163,10 @@ export function presentKmaLocationHourlyOverviewResponseV1(
         generatedAt: meta.generatedAt,
         requestId: meta.requestId,
       },
-      data: result.overview,
+      data: {
+        ...result.overview,
+        hourly: dropElapsedHourlyForecasts(result.overview.hourly, meta.generatedAt),
+      },
     });
   }
 

@@ -2,14 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { weatherLocation, type WeatherLocation } from '@life-weather/contracts';
 
+import { projectLatitudeLongitudeToAirKoreaTm } from '../services/index.js';
+
 import {
   createAirKoreaLocationCurrentAirQualityCompositionFromEnv,
   type AirKoreaLocationCurrentAirQualityCompositionDependencies,
 } from './airkorea-location-current-air-quality.js';
 
 /**
- * These tests assemble the **real** components: the three PR #82/#83/#84 provider-from-env
- * factories, the PR #85 application service, and the live AirKorea source metadata resolver — through
+ * These tests assemble the **real** components: the two PR #82/#83 provider-from-env factories, the
+ * local TM projection, the PR #85 application service, and the live AirKorea source metadata resolver — through
  * the statically-imported composition function. Nothing is mocked except the network (an injected
  * in-memory `fetchImpl`) and the clock (an injected fake clock). No real service key and no external
  * network.
@@ -256,9 +258,11 @@ describe('createAirKoreaLocationCurrentAirQualityCompositionFromEnv — success 
 });
 
 describe('createAirKoreaLocationCurrentAirQualityCompositionFromEnv — full success pipeline', () => {
-  it('resolves a CurrentAirQuality after exactly three provider calls, and the resolver reads the clock exactly once', async () => {
+  it('resolves a CurrentAirQuality after exactly two provider calls, and the resolver reads the clock exactly once', async () => {
     const { fetchImpl, calls } = dispatchAirKoreaFetch({
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([tmCoordinateItem()])),
+      tmCoordinate: () => {
+        throw new Error('must not be called — TM coordinates are projected locally');
+      },
       nearbyStation: () =>
         jsonOk(
           nearbyStationSuccessBody([
@@ -286,8 +290,19 @@ describe('createAirKoreaLocationCurrentAirQualityCompositionFromEnv — full suc
     if (!outcome.ok) {
       throw new Error(`expected success, got ${JSON.stringify(outcome)}`);
     }
+    // Two requests only: the nearby-station lookup, at the location's own projected position, and
+    // the measurement. No TM-coordinate lookup is made.
+    expect(calls).toHaveLength(2);
+    const nearbyUrl = calls[0]!.url as URL;
+    const expectedTm = projectLatitudeLongitudeToAirKoreaTm({
+      latitude: makeLocation().latitude,
+      longitude: makeLocation().longitude,
+    })!;
+    expect(nearbyUrl.pathname.endsWith('/getNearbyMsrstnList')).toBe(true);
+    expect(nearbyUrl.searchParams.get('tmX')).toBe(String(expectedTm.tmX));
+    expect(nearbyUrl.searchParams.get('tmY')).toBe(String(expectedTm.tmY));
     // Closest station (1.2km) is selected, not the farther one (5.0km) or upstream[0].
-    expect(calls).toHaveLength(3);
+    expect((calls[1]!.url as URL).searchParams.get('stationName')).toBe('종로구');
     expect(outcome.current.pm10MicrogramsPerCubicMeter).toBe(73);
     expect(outcome.current.pm25MicrogramsPerCubicMeter).toBe(44);
 
@@ -301,12 +316,12 @@ describe('createAirKoreaLocationCurrentAirQualityCompositionFromEnv — full suc
 
   it('returns the exact provider error reference on an upstream failure, without leaking the key', async () => {
     const { fetchImpl } = dispatchAirKoreaFetch({
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([])),
-      nearbyStation: () => {
-        throw new Error('must not be called — TM lookup failed first');
+      tmCoordinate: () => {
+        throw new Error('must not be called — TM coordinates are projected locally');
       },
+      nearbyStation: () => new Response('upstream unavailable', { status: 503 }),
       currentAirQuality: () => {
-        throw new Error('must not be called — TM lookup failed first');
+        throw new Error('must not be called — the nearby-station lookup failed first');
       },
     });
 
@@ -324,8 +339,8 @@ describe('createAirKoreaLocationCurrentAirQualityCompositionFromEnv — full suc
 
     expect(outcome).toEqual({
       ok: false,
-      stage: 'TM_COORDINATE_PROVIDER',
-      error: { kind: 'NO_DATA' },
+      stage: 'NEARBY_STATION_PROVIDER',
+      error: { kind: 'HTTP_ERROR', status: 503 },
     });
     expectNoLeakage(outcome);
   });

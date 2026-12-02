@@ -102,6 +102,7 @@ import {
   type WeatherOverview,
 } from '@life-weather/contracts';
 
+import type { KmaDayAnchorHourlyFetcher } from './kma-day-anchor-hourly.js';
 import {
   selectKmaHourlyFallbackResult,
   type KmaHourlyFallbackSelection,
@@ -116,6 +117,7 @@ import type {
   KmaLocationHourlyFallbackOptions,
   KmaLocationHourlyFallbackResult,
 } from './kma-location-hourly-fallback.js';
+import { startInParallel } from './start-in-parallel.js';
 
 /**
  * The caller-supplied input: a `product` plus a full contracts {@link WeatherLocation}. The `product`
@@ -229,15 +231,23 @@ function isKmaLocationFailure(
  * `assembleKmaHourlyWeatherOverview`.
  *
  * Pure construction: it calls no collaborator, parses no location, reads no clock/environment/network,
- * registers no listener, and starts no timer — the returned object merely closes over the four
+ * registers no listener, and starts no timer — the returned object merely closes over the injected
  * references. The same instance is safe to call many times; it holds no mutable state, cache, or
  * counter, and each call is independent of any previous one and returns a fresh wrapper object.
+ *
+ * The optional `dayAnchorFetcher` (see `kma-day-anchor-hourly.ts`) lets `daily` include today. When
+ * supplied it is started right after the facade, with the same parsed coordinates and the caller's
+ * `options` reference, so its round trip overlaps with the facade's. Its hours are used only on a
+ * selected trace, where they are handed to the assembler as `earlierHourly`; a `null` from it simply
+ * means "no earlier hours". On a `LOCATION` failure, a no-selection trace, or a facade rejection its
+ * outcome is dropped. When omitted, the service behaves exactly as it did without it.
  */
 export function createKmaLocationHourlyOverviewService(
   locationFallbackFacade: KmaLocationHourlyFallbackFacade,
   sourceMetadataResolver: KmaSelectedHourlySourceMetadataResolver,
   selectionPolicy: typeof selectKmaHourlyFallbackResult = selectKmaHourlyFallbackResult,
   overviewAssembler: typeof assembleKmaHourlyWeatherOverview = assembleKmaHourlyWeatherOverview,
+  dayAnchorFetcher?: KmaDayAnchorHourlyFetcher,
 ): KmaLocationHourlyOverviewService {
   return {
     fetchHourlyWeatherOverviewForLocation(input, options) {
@@ -258,6 +268,22 @@ export function createKmaLocationHourlyOverviewService(
           },
           options,
         );
+
+      // Step 2b: when a day-anchor fetcher is supplied, start it alongside the facade. It is consumed
+      // only on a selected trace; until then a synchronous throw or rejection stays parked.
+      const dayAnchorPromise =
+        dayAnchorFetcher === undefined
+          ? null
+          : startInParallel(() =>
+              dayAnchorFetcher(
+                {
+                  product: input.product,
+                  latitude: location.latitude,
+                  longitude: location.longitude,
+                },
+                options,
+              ),
+            );
 
       return resultPromise.then((result) => {
         // Step 3: a LOCATION failure is returned exactly as the facade produced it — no selection,
@@ -294,17 +320,35 @@ export function createKmaLocationHourlyOverviewService(
           selection,
         });
 
-        const overview = overviewAssembler({
-          location,
-          selection,
-          source,
-        });
+        if (dayAnchorPromise === null) {
+          const overview = overviewAssembler({
+            location,
+            selection,
+            source,
+          });
 
-        return {
-          ok: true,
-          selection,
-          overview,
-        };
+          return {
+            ok: true,
+            selection,
+            overview,
+          };
+        }
+
+        // Step 5c: with a day-anchor fetcher, wait for the hours it is already fetching and pass them
+        // to the assembler for the daily derivation. `null` means there are none to add.
+        return dayAnchorPromise.then((earlierHourly) => {
+          const overview = overviewAssembler(
+            earlierHourly === null
+              ? { location, selection, source }
+              : { location, selection, source, earlierHourly },
+          );
+
+          return {
+            ok: true,
+            selection,
+            overview,
+          };
+        });
       });
     },
   };

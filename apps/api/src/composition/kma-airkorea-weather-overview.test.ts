@@ -149,24 +149,12 @@ function kmaEmptySuccessBody(): string {
 // AirKorea raw fixtures.
 // ---------------------------------------------------------------------------
 
-function tmCoordinateSuccessBody(items: readonly Record<string, unknown>[]): string {
-  return JSON.stringify({
-    response: {
-      header: { resultCode: '00', resultMsg: 'NORMAL_CODE' },
-      body: { numOfRows: 100, pageNo: 1, totalCount: items.length, items },
-    },
-  });
-}
-
-function tmCoordinateItem(overrides: Record<string, unknown> = {}) {
-  return {
-    sidoName: '서울특별시',
-    sggName: '종로구',
-    umdName: '혜화동',
-    tmX: '200089.126044',
-    tmY: '453946.42329',
-    ...overrides,
-  };
+/**
+ * The TM-coordinate lookup (`getTMStdrCrdnt`) is no longer part of the pipeline: TM coordinates are
+ * projected locally from the location's position. Any request to it is a regression.
+ */
+function tmCoordinateMustNotBeRequested(): Response {
+  throw new Error('must not be called — TM coordinates are projected locally');
 }
 
 function nearbyStationSuccessBody(items: readonly Record<string, unknown>[]): string {
@@ -380,7 +368,7 @@ describe('createKmaAirKoreaWeatherOverviewCompositionFromEnv — full success pi
     const { fetchImpl, calls } = dispatchFetch({
       vilageFcst: () => jsonOk(kmaSuccessBody(completeShortSlotItems('0500'))),
       ultraSrtNcst: () => jsonOk(kmaSuccessBody(fullCurrentSlotItems())),
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([tmCoordinateItem()])),
+      tmCoordinate: tmCoordinateMustNotBeRequested,
       nearbyStation: () => jsonOk(nearbyStationSuccessBody([nearbyStationItem()])),
       currentAirQuality: () => jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
     });
@@ -404,8 +392,9 @@ describe('createKmaAirKoreaWeatherOverviewCompositionFromEnv — full success pi
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(`expected success, got ${JSON.stringify(result)}`);
 
-    // One hourly + one current + three AirKorea calls (no hourly fallback needed here).
-    expect(calls).toHaveLength(5);
+    // One hourly + one current + two AirKorea calls (nearby station, measurement). The TM
+    // coordinates are projected locally, and no hourly fallback is needed here.
+    expect(calls).toHaveLength(4);
 
     expect(result.overview.hourly.length).toBeGreaterThan(0);
     expect(result.overview.current).not.toBeNull();
@@ -422,12 +411,12 @@ describe('createKmaAirKoreaWeatherOverviewCompositionFromEnv — full success pi
     expectNoLeakage(result);
   });
 
-  it('reaches the documented maximum of 6 provider calls when the KMA hourly fallback is exhausted', async () => {
+  it('reaches the documented maximum of 5 provider calls when the KMA hourly fallback is exhausted', async () => {
     const { fetchImpl, calls } = dispatchFetch({
       // Both hourly attempts (primary + previous) come back empty → 2 hourly fetches, no selection.
       vilageFcst: () => jsonOk(kmaEmptySuccessBody()),
       ultraSrtNcst: () => jsonOk(kmaSuccessBody(fullCurrentSlotItems())),
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([tmCoordinateItem()])),
+      tmCoordinate: tmCoordinateMustNotBeRequested,
       nearbyStation: () => jsonOk(nearbyStationSuccessBody([nearbyStationItem()])),
       currentAirQuality: () => jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
     });
@@ -450,24 +439,22 @@ describe('createKmaAirKoreaWeatherOverviewCompositionFromEnv — full success pi
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(`expected success, got ${JSON.stringify(result)}`);
 
-    // 2 hourly (primary + previous, both empty) + 1 current + 3 AirKorea = 6, the documented ceiling.
-    expect(calls).toHaveLength(6);
+    // 2 hourly (primary + previous, both empty) + 1 current + 2 AirKorea = 5, the documented ceiling.
+    expect(calls).toHaveLength(5);
     expect(result.overview.hourly).toEqual([]);
     expect(result.overview.missingSections).toContain('HOURLY');
     expect(result.overview.current).not.toBeNull();
     expect(result.overview.airQuality.current).not.toBeNull();
   });
 
-  it('degrades to airQuality missing (never fails the request) when AirKorea cannot resolve a TM candidate', async () => {
+  it('degrades to airQuality missing (never fails the request) when the nearby-station lookup fails', async () => {
     const { fetchImpl, calls } = dispatchFetch({
       vilageFcst: () => jsonOk(kmaSuccessBody(completeShortSlotItems('0500'))),
       ultraSrtNcst: () => jsonOk(kmaSuccessBody(fullCurrentSlotItems())),
-      tmCoordinate: () => jsonOk(tmCoordinateSuccessBody([])),
-      nearbyStation: () => {
-        throw new Error('must not be called — TM lookup returned NO_DATA');
-      },
+      tmCoordinate: tmCoordinateMustNotBeRequested,
+      nearbyStation: () => new Response('upstream unavailable', { status: 503 }),
       currentAirQuality: () => {
-        throw new Error('must not be called — TM lookup returned NO_DATA');
+        throw new Error('must not be called — the nearby-station lookup failed first');
       },
     });
     const { clock } = scriptedClock([
@@ -490,23 +477,18 @@ describe('createKmaAirKoreaWeatherOverviewCompositionFromEnv — full success pi
     if (!result.ok) throw new Error(`expected success, got ${JSON.stringify(result)}`);
     expect(result.overview.airQuality.current).toBeNull();
     expect(result.overview.missingSections).toContain('AIR_QUALITY_CURRENT');
-    // Hourly + current + the one AirKorea TM call — nearby-station and current-AQ never called.
+    // Hourly + current + the one failed AirKorea nearby-station call — the measurement is never
+    // requested.
     expect(calls).toHaveLength(3);
   });
 
-  it('district-level location (adminArea3 null): KMA succeeds, AirKorea degrades without any AirKorea fetch', async () => {
+  it('district-level location (adminArea3 null): air quality is resolved from the position, with no dong name needed', async () => {
     const { fetchImpl, calls } = dispatchFetch({
       vilageFcst: () => jsonOk(kmaSuccessBody(completeShortSlotItems('0500'))),
       ultraSrtNcst: () => jsonOk(kmaSuccessBody(fullCurrentSlotItems())),
-      tmCoordinate: () => {
-        throw new Error('must not be called — adminArea3 is null');
-      },
-      nearbyStation: () => {
-        throw new Error('must not be called — adminArea3 is null');
-      },
-      currentAirQuality: () => {
-        throw new Error('must not be called — adminArea3 is null');
-      },
+      tmCoordinate: tmCoordinateMustNotBeRequested,
+      nearbyStation: () => jsonOk(nearbyStationSuccessBody([nearbyStationItem()])),
+      currentAirQuality: () => jsonOk(currentAirQualitySuccessBody([currentAirQualityItem()])),
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
@@ -526,11 +508,15 @@ describe('createKmaAirKoreaWeatherOverviewCompositionFromEnv — full success pi
 
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(`expected success, got ${JSON.stringify(result)}`);
-    expect(result.overview.airQuality.current).toBeNull();
-    expect(result.overview.missingSections).toContain('AIR_QUALITY_CURRENT');
+    // A district-level location used to be rejected for lacking a dong; it now gets air quality.
+    expect(result.overview.airQuality.current).not.toBeNull();
+    expect(result.overview.missingSections).not.toContain('AIR_QUALITY_CURRENT');
     expect(result.overview.current).not.toBeNull();
-    // Hourly + current only — AirKorea's own upfront LOCATION check rejects before any fetch.
-    expect(calls).toHaveLength(2);
+    // Hourly + current + nearby station + measurement.
+    expect(calls).toHaveLength(4);
+    expect(calls.map((call) => (call.url as URL).pathname.split('/').pop())).toEqual(
+      expect.arrayContaining(['getNearbyMsrstnList', 'getMsrstnAcctoRltmMesureDnsty']),
+    );
   });
 });
 

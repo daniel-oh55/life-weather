@@ -1,5 +1,6 @@
 import type {
   CurrentAirQuality,
+  DailyForecast,
   HourlyForecast,
   AirQualityGrade,
   WeatherCondition,
@@ -129,8 +130,59 @@ function formatHourlyPreviewTime(forecastAt: string, timeZone: string): string {
   }
 }
 
+/** The calendar date (`YYYY-MM-DD`) of an ISO instant in the given timezone, or `null`. */
+function formatCalendarDate(instant: string, timeZone: string): string | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(instant));
+    const read = (type: string): string => parts.find((part) => part.type === type)?.value ?? '';
+    const year = read('year');
+    const month = read('month');
+    const day = read('day');
+    return year !== '' && month !== '' && day !== '' ? `${year}-${month}-${day}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The hero's `최고 30° · 최저 11°` line for today, or `null` when the response carries no daily
+ * entry for today. "Today" is the response's own `generatedAt` in the saved location's timezone —
+ * never the device clock — and only temperatures the entry actually has are shown.
+ */
+function describeTodayHighLow(
+  daily: readonly DailyForecast[],
+  generatedAt: string,
+  timeZone: string,
+): string | null {
+  const today = formatCalendarDate(generatedAt, timeZone);
+  if (today === null) {
+    return null;
+  }
+  const day = daily.find((entry) => entry.date === today);
+  if (day === undefined) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (day.maximumTemperatureCelsius !== null) {
+    parts.push(`최고 ${day.maximumTemperatureCelsius}°`);
+  }
+  if (day.minimumTemperatureCelsius !== null) {
+    parts.push(`최저 ${day.minimumTemperatureCelsius}°`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 /** The current-weather hero card, covering every `weatherQuery` state including degraded SUCCESS. */
-function renderHero(weatherQuery: MobileWeatherQuerySnapshot, onRetry: () => void) {
+function renderHero(
+  weatherQuery: MobileWeatherQuerySnapshot,
+  onRetry: () => void,
+  timeZone: string,
+) {
   if (weatherQuery.status === 'IDLE' || weatherQuery.status === 'LOADING') {
     return (
       <View style={[styles.hero, styles.heroCentered]}>
@@ -167,6 +219,11 @@ function renderHero(weatherQuery: MobileWeatherQuerySnapshot, onRetry: () => voi
 
   const airQuality = weatherQuery.data.data.airQuality.current;
   const airQualityPillText = airQuality !== null ? describeAirQualityPill(airQuality) : null;
+  const todayHighLowText = describeTodayHighLow(
+    weatherQuery.data.data.daily,
+    weatherQuery.data.meta.generatedAt,
+    timeZone,
+  );
 
   return (
     <View style={styles.hero}>
@@ -175,6 +232,11 @@ function renderHero(weatherQuery: MobileWeatherQuerySnapshot, onRetry: () => voi
         <Text style={styles.heroTemperature}>{`${current.temperatureCelsius}°`}</Text>
       </View>
       <Text style={styles.heroConditionLabel}>{CONDITION_LABELS[current.condition]}</Text>
+      {todayHighLowText !== null ? (
+        <Text style={styles.heroHighLowText} accessibilityLabel={`오늘 ${todayHighLowText}`}>
+          {todayHighLowText}
+        </Text>
+      ) : null}
       <View style={styles.heroDetailRow}>
         {current.feelsLikeCelsius !== null ? (
           <Text style={styles.heroDetailText}>{`체감 ${current.feelsLikeCelsius}°C`}</Text>
@@ -318,7 +380,7 @@ export default function HomeScreen() {
 
         {savedLocations.status === 'READY' && selectedLocation !== null ? (
           <>
-            {renderHero(weatherQuery, handleWeatherRetry)}
+            {renderHero(weatherQuery, handleWeatherRetry, selectedLocation.timezone)}
 
             {weatherQuery.status === 'SUCCESS' ? (
               <WeatherFreshnessNotice
@@ -483,6 +545,11 @@ const styles = StyleSheet.create({
   },
   heroConditionLabel: {
     fontSize: 16,
+    color: TEXT_ON_HERO,
+  },
+  heroHighLowText: {
+    fontSize: 15,
+    fontWeight: '600',
     color: TEXT_ON_HERO,
   },
   heroDetailRow: {

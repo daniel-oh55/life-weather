@@ -13,11 +13,6 @@ import type {
   AirKoreaNearbyStationProviderError,
   AirKoreaNearbyStationProviderResult,
   AirKoreaNearbyStationRequest,
-  AirKoreaTmCoordinateCandidate,
-  AirKoreaTmCoordinateProvider,
-  AirKoreaTmCoordinateProviderError,
-  AirKoreaTmCoordinateProviderResult,
-  AirKoreaTmCoordinateRequest,
 } from '../providers/airkorea/index.js';
 import {
   createAirKoreaLocationCurrentAirQualityService,
@@ -25,12 +20,17 @@ import {
   type AirKoreaLocationCurrentAirQualityOptions,
   type AirKoreaLocationCurrentAirQualityResult,
 } from './airkorea-location-current-air-quality.js';
+import {
+  projectLatitudeLongitudeToAirKoreaTm,
+  type AirKoreaTmCoordinate,
+  type AirKoreaTmProjectionInput,
+  type AirKoreaTmProjector,
+} from './airkorea-tm-projection.js';
 
 // ---------------------------------------------------------------------------
 // Fixture builders — every mutable fixture is built fresh per call.
 // ---------------------------------------------------------------------------
 
-/** A fresh, complete, schema-valid Korean leaf `WeatherLocation` (has a non-null adminArea3). */
 function makeLocation(overrides: Partial<WeatherLocation> = {}): WeatherLocation {
   return {
     id: 'loc_seoul_hyehwa',
@@ -50,19 +50,6 @@ function makeInput(
   overrides: { readonly location?: WeatherLocation } = {},
 ): AirKoreaLocationCurrentAirQualityInput {
   return { location: overrides.location ?? makeLocation() };
-}
-
-function makeTmCandidate(
-  overrides: Partial<AirKoreaTmCoordinateCandidate> = {},
-): AirKoreaTmCoordinateCandidate {
-  return {
-    sidoName: '서울특별시',
-    sggName: '종로구',
-    umdName: '혜화동',
-    tmX: 200089.126044,
-    tmY: 453946.42329,
-    ...overrides,
-  };
 }
 
 function makeStationCandidate(
@@ -95,7 +82,7 @@ function makeCurrentObservation(
 }
 
 // ---------------------------------------------------------------------------
-// Collaborator stubs — vi.fn-backed fakes recording every call by reference.
+// Collaborator stubs.
 // ---------------------------------------------------------------------------
 
 interface RecordedCall<TRequest> {
@@ -103,46 +90,14 @@ interface RecordedCall<TRequest> {
   readonly options: AirKoreaLocationCurrentAirQualityOptions | undefined;
 }
 
-function createTmProviderStub(
-  respond: (
-    request: AirKoreaTmCoordinateRequest,
-  ) => Promise<AirKoreaTmCoordinateProviderResult> | AirKoreaTmCoordinateProviderResult,
-) {
-  const calls: RecordedCall<AirKoreaTmCoordinateRequest>[] = [];
-  const fetchTmCoordinates = vi.fn(
-    (request: AirKoreaTmCoordinateRequest, options?: AirKoreaLocationCurrentAirQualityOptions) => {
-      calls.push({ request, options });
-      return Promise.resolve(respond(request));
-    },
-  );
-  const provider: AirKoreaTmCoordinateProvider = { fetchTmCoordinates };
-  return { provider, fetchTmCoordinates, calls };
-}
-
-function resolvingTmProvider(result: AirKoreaTmCoordinateProviderResult) {
-  return createTmProviderStub(() => result);
-}
-
-function tmProviderThatSyncThrows(error: unknown) {
-  const fetchTmCoordinates = vi.fn(() => {
-    throw error;
+/** A projector stub that records each input and returns `output`. */
+function createProjectorStub(output: AirKoreaTmCoordinate | null = { tmX: 199950.5, tmY: 454070.2 }) {
+  const calls: AirKoreaTmProjectionInput[] = [];
+  const projector = vi.fn((input: AirKoreaTmProjectionInput): AirKoreaTmCoordinate | null => {
+    calls.push(input);
+    return output;
   });
-  const provider: AirKoreaTmCoordinateProvider = { fetchTmCoordinates };
-  return { provider, fetchTmCoordinates };
-}
-
-function tmProviderThatRejects(error: unknown) {
-  const fetchTmCoordinates = vi.fn(() => Promise.reject(error));
-  const provider: AirKoreaTmCoordinateProvider = { fetchTmCoordinates };
-  return { provider, fetchTmCoordinates };
-}
-
-function neverTmProvider() {
-  const fetchTmCoordinates = vi.fn((): Promise<AirKoreaTmCoordinateProviderResult> => {
-    throw new Error('test setup: TM coordinate provider must not be called');
-  });
-  const provider: AirKoreaTmCoordinateProvider = { fetchTmCoordinates };
-  return { provider, fetchTmCoordinates };
+  return { projector: projector as AirKoreaTmProjector & typeof projector, calls };
 }
 
 function createNearbyProviderStub(
@@ -163,12 +118,6 @@ function createNearbyProviderStub(
 
 function resolvingNearbyProvider(result: AirKoreaNearbyStationProviderResult) {
   return createNearbyProviderStub(() => result);
-}
-
-function nearbyProviderThatRejects(error: unknown) {
-  const fetchNearbyStations = vi.fn(() => Promise.reject(error));
-  const provider: AirKoreaNearbyStationProvider = { fetchNearbyStations };
-  return { provider, fetchNearbyStations };
 }
 
 function neverNearbyProvider() {
@@ -210,15 +159,19 @@ function neverCurrentProvider() {
   return { provider, fetchCurrentAirQuality };
 }
 
-/** A default fully-wired happy-path graph: exactly one exact TM match and one nearby station. */
-function makeHappyPathProviders() {
-  const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
+/** A projector, a one-station nearby provider and a valid current provider. */
+function makeHappyPath() {
+  const tm = createProjectorStub();
   const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
   const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
-  return { tm, nearby, current };
+  const service = createAirKoreaLocationCurrentAirQualityService(
+    tm.projector,
+    nearby.provider,
+    current.provider,
+  );
+  return { tm, nearby, current, service };
 }
 
-/** Capture whatever a thunk throws synchronously, or `undefined` when it does not throw. */
 function captureSynchronousError(fn: () => unknown): unknown {
   try {
     fn();
@@ -248,22 +201,15 @@ describe('fixture sanity', () => {
 
 describe('createAirKoreaLocationCurrentAirQualityService — construction', () => {
   it('calls no collaborator on construction alone', () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
+    const { tm, nearby, current } = makeHappyPath();
 
-    createAirKoreaLocationCurrentAirQualityService(tm.provider, nearby.provider, current.provider);
-
-    expect(tm.fetchTmCoordinates).not.toHaveBeenCalled();
+    expect(tm.projector).not.toHaveBeenCalled();
     expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
     expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
   });
 
   it('exposes exactly one public method key that is callable', () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+    const { service } = makeHappyPath();
 
     expect(Object.keys(service)).toEqual(['fetchCurrentAirQualityForLocation']);
     expect(typeof service.fetchCurrentAirQualityForLocation).toBe('function');
@@ -271,446 +217,235 @@ describe('createAirKoreaLocationCurrentAirQualityService — construction', () =
 });
 
 // ---------------------------------------------------------------------------
-// B. WeatherLocation validation and supported-location policy.
+// B. Location validation and supported-location policy.
 // ---------------------------------------------------------------------------
 
-describe('fetchCurrentAirQualityForLocation — WeatherLocation validation', () => {
-  it('a valid leaf KR location proceeds to call the TM provider', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(result.ok).toBe(true);
-    expect(tm.fetchTmCoordinates).toHaveBeenCalledTimes(1);
-  });
-
-  it('throws a synchronous ZodError for an invalid contract location and calls zero providers', () => {
-    const tm = neverTmProvider();
+describe('fetchCurrentAirQualityForLocation — location policy', () => {
+  it('throws a synchronous ZodError for an invalid contract location and calls nothing', () => {
+    const tm = createProjectorStub();
     const nearby = neverNearbyProvider();
     const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
+      tm.projector,
       nearby.provider,
       current.provider,
     );
-
-    const input = makeInput({ location: makeLocation({ countryCode: 'kr' }) });
 
     const error = captureSynchronousError(() =>
-      service.fetchCurrentAirQualityForLocation(input),
+      service.fetchCurrentAirQualityForLocation(
+        makeInput({ location: makeLocation({ latitude: 999 }) }),
+      ),
     );
 
-    expect(error).toBeInstanceOf(Error);
     expect((error as { name?: string }).name).toBe('ZodError');
-    expect(tm.fetchTmCoordinates).not.toHaveBeenCalled();
+    expect(tm.projector).not.toHaveBeenCalled();
     expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
   });
 
-  it('non-KR countryCode fails as LOCATION/UNSUPPORTED_COUNTRY and calls zero providers', async () => {
-    const tm = neverTmProvider();
+  it('fails a non-KR location as LOCATION/UNSUPPORTED_COUNTRY without projecting or fetching', async () => {
+    const tm = createProjectorStub();
     const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
+      tm.projector,
       nearby.provider,
-      current.provider,
+      neverCurrentProvider().provider,
     );
 
-    const input = makeInput({ location: makeLocation({ countryCode: 'US' }) });
-    const result = await service.fetchCurrentAirQualityForLocation(input);
+    const result = await service.fetchCurrentAirQualityForLocation(
+      makeInput({ location: makeLocation({ countryCode: 'JP' }) }),
+    );
 
-    expect(result).toEqual({
-      ok: false,
-      stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_COUNTRY' },
-    });
-    expect(tm.fetchTmCoordinates).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: false, stage: 'LOCATION', error: { kind: 'UNSUPPORTED_COUNTRY' } });
+    expect(tm.projector).not.toHaveBeenCalled();
     expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
   });
 
-  it('adminArea3 === null fails as LOCATION/UNSUPPORTED_ADMINISTRATIVE_LEVEL and calls zero providers', async () => {
-    const tm = neverTmProvider();
+  it('fails as LOCATION/UNSUPPORTED_LOCATION, with no fetch, when the projector rejects the position', async () => {
+    const tm = createProjectorStub(null);
     const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
+      tm.projector,
       nearby.provider,
-      current.provider,
-    );
-
-    const input = makeInput({
-      location: makeLocation({ adminArea3: null, displayName: '서울특별시 종로구' }),
-    });
-    const result = await service.fetchCurrentAirQualityForLocation(input);
-
-    expect(result).toEqual({
-      ok: false,
-      stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
-    });
-    expect(tm.fetchTmCoordinates).not.toHaveBeenCalled();
-    expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
-  });
-
-  it('does not leak latitude/longitude/displayName/raw values in a LOCATION error', async () => {
-    const tm = neverTmProvider();
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    const input = makeInput({ location: makeLocation({ adminArea3: null }) });
-    const result = await service.fetchCurrentAirQualityForLocation(input);
-
-    const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('37.');
-    expect(serialized).not.toContain('127.');
-    expect(serialized).not.toContain('서울');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// C. TM request shape and forwarding.
-// ---------------------------------------------------------------------------
-
-describe('fetchCurrentAirQualityForLocation — TM request', () => {
-  it('sends exactly adminArea3 as umdName, in a fresh request object, exactly once', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    const input = makeInput();
-    await service.fetchCurrentAirQualityForLocation(input);
-
-    expect(tm.fetchTmCoordinates).toHaveBeenCalledTimes(1);
-    expect(tm.calls[0].request).toEqual({ umdName: input.location.adminArea3 });
-    expect(tm.calls[0].request).not.toBe(input.location);
-    expect(Object.keys(tm.calls[0].request)).toEqual(['umdName']);
-  });
-
-  it('forwards the caller options by exact reference to the TM provider', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    const options: AirKoreaLocationCurrentAirQualityOptions = {
-      signal: new AbortController().signal,
-    };
-    await service.fetchCurrentAirQualityForLocation(makeInput(), options);
-
-    expect(tm.calls[0].options).toBe(options);
-    expect(tm.calls[0].options?.signal).toBe(options.signal);
-  });
-
-  it('forwards exactly undefined when options are omitted', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(tm.fetchTmCoordinates.mock.calls[0][1]).toBeUndefined();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// D. TM candidate resolution.
-// ---------------------------------------------------------------------------
-
-describe('fetchCurrentAirQualityForLocation — TM candidate resolution', () => {
-  it('selects the exact match even when candidate[0] is a different region (no first-candidate shortcut)', async () => {
-    const wrongRegion = makeTmCandidate({ sidoName: '부산광역시', sggName: '해운대구', tmX: 1, tmY: 1 });
-    const correct = makeTmCandidate();
-    const tm = resolvingTmProvider({ ok: true, candidates: [wrongRegion, correct] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
-    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(nearby.calls[0].request).toEqual({ tmX: correct.tmX, tmY: correct.tmY });
-  });
-
-  it('requires exact adminArea1/adminArea2/adminArea3 matching', async () => {
-    const partialMismatchSgg = makeTmCandidate({ sggName: '다른구' });
-    const tm = resolvingTmProvider({ ok: true, candidates: [partialMismatchSgg] });
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
+      neverCurrentProvider().provider,
     );
 
     const result = await service.fetchCurrentAirQualityForLocation(makeInput());
 
-    expect(result).toEqual({
-      ok: false,
-      stage: 'LOCATION',
-      error: { kind: 'TM_COORDINATE_NOT_FOUND' },
-    });
+    expect(result).toEqual({ ok: false, stage: 'LOCATION', error: { kind: 'UNSUPPORTED_LOCATION' } });
+    expect(tm.projector).toHaveBeenCalledTimes(1);
     expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
   });
 
-  it('supports an adminArea2-null location by skipping the sggName comparison', async () => {
-    const location = makeLocation({ adminArea2: null, displayName: '서울특별시 혜화동' });
-    const candidateA = makeTmCandidate({ sggName: '종로구' });
-    const candidateB = makeTmCandidate({ sggName: '성북구', tmX: 999, tmY: 999 });
-    // Two candidates differing only by sggName both match when adminArea2 is null, so this is
-    // ambiguous — pinning that adminArea2-null does not silently pick the first sggName variant.
-    const tm = resolvingTmProvider({ ok: true, candidates: [candidateA, candidateB] });
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
+  it('does not leak coordinates, names, or raw values in a LOCATION error', async () => {
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
+      createProjectorStub(null).projector,
+      neverNearbyProvider().provider,
+      neverCurrentProvider().provider,
     );
 
-    const result = await service.fetchCurrentAirQualityForLocation(makeInput({ location }));
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+    const serialized = JSON.stringify(result);
 
-    expect(result).toEqual({
-      ok: false,
-      stage: 'LOCATION',
-      error: { kind: 'AMBIGUOUS_TM_COORDINATE' },
-    });
+    expect(serialized).not.toContain('37.5861');
+    expect(serialized).not.toContain('127.0022');
+    expect(serialized).not.toContain('혜화동');
   });
 
-  it('an adminArea2-null location resolves cleanly when only one candidate matches sido/umd', async () => {
-    const location = makeLocation({ adminArea2: null, displayName: '서울특별시 혜화동' });
-    const onlyMatch = makeTmCandidate({ sggName: '종로구' });
-    const tm = resolvingTmProvider({ ok: true, candidates: [onlyMatch] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
-    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+  it.each([
+    ['a dong-level location', makeLocation()],
+    ['a district-level location with no dong', makeLocation({ adminArea3: null })],
+    ['a city-level location with no district or dong', makeLocation({ adminArea2: null, adminArea3: null })],
+    ['a location whose names AirKorea would not recognise', makeLocation({ adminArea1: '강원특별자치도', adminArea3: '방배4동' })],
+  ])('serves %s — the administrative names play no part', async (_name, location) => {
+    const { service, nearby } = makeHappyPath();
 
     const result = await service.fetchCurrentAirQualityForLocation(makeInput({ location }));
 
     expect(result.ok).toBe(true);
-    expect(nearby.calls[0].request).toEqual({ tmX: onlyMatch.tmX, tmY: onlyMatch.tmY });
+    expect(nearby.fetchNearbyStations).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C. TM coordinates come from the location's own position.
+// ---------------------------------------------------------------------------
+
+describe('fetchCurrentAirQualityForLocation — TM coordinates', () => {
+  it('projects exactly the parsed latitude/longitude, once, in a fresh input object', async () => {
+    const { service, tm } = makeHappyPath();
+    const input = makeInput();
+
+    await service.fetchCurrentAirQualityForLocation(input);
+
+    expect(tm.projector).toHaveBeenCalledTimes(1);
+    expect(tm.calls[0]).toEqual({ latitude: 37.5861, longitude: 127.0022 });
+    expect(tm.calls[0]).not.toBe(input.location);
   });
 
-  it('zero exact matches → LOCATION/TM_COORDINATE_NOT_FOUND', async () => {
-    const tm = resolvingTmProvider({ ok: true, candidates: [] });
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+  it('sends the projected coordinates to the nearby-station provider, in a fresh request, once', async () => {
+    const { service, nearby } = makeHappyPath();
 
-    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+    await service.fetchCurrentAirQualityForLocation(makeInput());
 
-    expect(result).toEqual({
-      ok: false,
-      stage: 'LOCATION',
-      error: { kind: 'TM_COORDINATE_NOT_FOUND' },
-    });
+    expect(nearby.fetchNearbyStations).toHaveBeenCalledTimes(1);
+    expect(nearby.calls[0]!.request).toEqual({ tmX: 199950.5, tmY: 454070.2 });
   });
 
-  it('multiple exact matches → LOCATION/AMBIGUOUS_TM_COORDINATE, never candidates[0]', async () => {
-    const first = makeTmCandidate({ tmX: 1, tmY: 1 });
-    const second = makeTmCandidate({ tmX: 2, tmY: 2 });
-    const tm = resolvingTmProvider({ ok: true, candidates: [first, second] });
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
+  it('with the real projector, sends the live-checked TM position for the 중구 station coordinates', async () => {
+    const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
+      projectLatitudeLongitudeToAirKoreaTm,
       nearby.provider,
-      current.provider,
+      resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() }).provider,
     );
 
-    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+    await service.fetchCurrentAirQualityForLocation(
+      makeInput({ location: makeLocation({ latitude: 37.564639, longitude: 126.975961 }) }),
+    );
 
-    expect(result).toEqual({
-      ok: false,
-      stage: 'LOCATION',
-      error: { kind: 'AMBIGUOUS_TM_COORDINATE' },
-    });
+    expect(nearby.calls[0]!.request).toEqual({ tmX: 197621.1, tmY: 451683.8 });
+  });
+
+  it('with the real projector, a position outside Korea makes no request', async () => {
+    const nearby = neverNearbyProvider();
+    const service = createAirKoreaLocationCurrentAirQualityService(
+      projectLatitudeLongitudeToAirKoreaTm,
+      nearby.provider,
+      neverCurrentProvider().provider,
+    );
+
+    const result = await service.fetchCurrentAirQualityForLocation(
+      makeInput({ location: makeLocation({ latitude: 0, longitude: 0 }) }),
+    );
+
+    expect(result).toEqual({ ok: false, stage: 'LOCATION', error: { kind: 'UNSUPPORTED_LOCATION' } });
     expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
   });
 });
 
 // ---------------------------------------------------------------------------
-// E. Short-circuit behavior.
+// D. Short circuit — a failed stage stops the chain.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentAirQualityForLocation — short circuit', () => {
-  it('TM provider failure prevents nearby-station and current provider calls', async () => {
-    const tmError: AirKoreaTmCoordinateProviderError = { kind: 'TIMEOUT' };
-    const tm = resolvingTmProvider({ ok: false, error: tmError });
-    const nearby = neverNearbyProvider();
+  it('returns the nearby-station provider error by exact reference and never asks for a measurement', async () => {
+    const error: AirKoreaNearbyStationProviderError = { kind: 'TIMEOUT' };
     const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: false, error }).provider,
       current.provider,
     );
 
     const result = await service.fetchCurrentAirQualityForLocation(makeInput());
 
-    expect(result).toEqual({ ok: false, stage: 'TM_COORDINATE_PROVIDER', error: tmError });
-    expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: false, stage: 'NEARBY_STATION_PROVIDER', error });
+    expect((result as { error: unknown }).error).toBe(error);
     expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
   });
 
-  it('TM location-resolution failure (ambiguous/not-found) prevents later provider calls', async () => {
-    const tm = resolvingTmProvider({ ok: true, candidates: [] });
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
+  it('returns the current provider error by exact reference, without normalizing', async () => {
+    const error: AirKoreaCurrentAirQualityProviderError = { kind: 'NETWORK_ERROR' };
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] }).provider,
+      resolvingCurrentProvider({ ok: false, error }).provider,
     );
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(result).toEqual({ ok: false, stage: 'CURRENT_PROVIDER', error });
+    expect((result as { error: unknown }).error).toBe(error);
+  });
+
+  it('makes exactly two provider calls on a successful invocation', async () => {
+    const { service, nearby, current } = makeHappyPath();
 
     await service.fetchCurrentAirQualityForLocation(makeInput());
 
-    expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
-  });
-
-  it('nearby-station provider failure prevents the current-provider and normalizer from running', async () => {
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearbyError: AirKoreaNearbyStationProviderError = { kind: 'NO_DATA' };
-    const nearby = resolvingNearbyProvider({ ok: false, error: nearbyError });
-    const current = neverCurrentProvider();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(result).toEqual({ ok: false, stage: 'NEARBY_STATION_PROVIDER', error: nearbyError });
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
-  });
-
-  it('current provider failure prevents the normalizer from running (NORMALIZATION not reached)', async () => {
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
-    const currentError: AirKoreaCurrentAirQualityProviderError = { kind: 'NO_DATA' };
-    const current = resolvingCurrentProvider({ ok: false, error: currentError });
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(result).toEqual({ ok: false, stage: 'CURRENT_PROVIDER', error: currentError });
-  });
-
-  it('makes at most 3 network calls total on a fully supported successful invocation', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(tm.fetchTmCoordinates).toHaveBeenCalledTimes(1);
     expect(nearby.fetchNearbyStations).toHaveBeenCalledTimes(1);
     expect(current.fetchCurrentAirQuality).toHaveBeenCalledTimes(1);
   });
 });
 
 // ---------------------------------------------------------------------------
-// F. Closest-station selection.
+// E. Closest-station selection.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentAirQualityForLocation — closest station', () => {
+  async function selectedStationFor(stations: readonly AirKoreaNearbyStationCandidate[]) {
+    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
+    const service = createAirKoreaLocationCurrentAirQualityService(
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations }).provider,
+      current.provider,
+    );
+
+    await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    return current.calls[0]!.request;
+  }
+
   it('selects the nearest candidate even when it is not upstream index 0', async () => {
     const far = makeStationCandidate({ stationName: 'Far', distanceKm: 9.9 });
     const near = makeStationCandidate({ stationName: 'Near', distanceKm: 0.5 });
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [far, near] });
-    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
 
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(current.calls[0].request).toEqual({ stationName: 'Near' });
+    expect(await selectedStationFor([far, near])).toEqual({ stationName: 'Near' });
   });
 
-  it('breaks an equal-distance tie by stationName ascending, independent of upstream order (A before B)', async () => {
-    const stationA = makeStationCandidate({ stationName: 'A', distanceKm: 3 });
-    const stationB = makeStationCandidate({ stationName: 'B', distanceKm: 3 });
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [stationB, stationA] });
-    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+  it('breaks an equal-distance tie by stationName ascending, independent of upstream order', async () => {
+    const a = makeStationCandidate({ stationName: 'A', distanceKm: 1 });
+    const b = makeStationCandidate({ stationName: 'B', distanceKm: 1 });
 
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(current.calls[0].request).toEqual({ stationName: 'A' });
+    expect(await selectedStationFor([a, b])).toEqual({ stationName: 'A' });
+    expect(await selectedStationFor([b, a])).toEqual({ stationName: 'A' });
   });
 
-  it('breaks an equal-distance tie by stationName ascending in the reverse upstream order too (still A)', async () => {
-    const stationA = makeStationCandidate({ stationName: 'A', distanceKm: 3 });
-    const stationB = makeStationCandidate({ stationName: 'B', distanceKm: 3 });
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [stationA, stationB] });
-    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(current.calls[0].request).toEqual({ stationName: 'A' });
-  });
-
-  it('fails closed with LOCATION/NEARBY_STATION_NOT_FOUND if the provider defensively returns zero stations', async () => {
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [] });
+  it('fails closed with LOCATION/NEARBY_STATION_NOT_FOUND if the provider returns zero stations', async () => {
     const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations: [] }).provider,
       current.provider,
     );
 
@@ -726,17 +461,12 @@ describe('fetchCurrentAirQualityForLocation — closest station', () => {
 });
 
 // ---------------------------------------------------------------------------
-// G. Normalization.
+// F. Normalization.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentAirQualityForLocation — normalization', () => {
   it('exercises the real normalizer: valid provider success → CurrentAirQuality success', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+    const { service } = makeHappyPath();
 
     const result = await service.fetchCurrentAirQualityForLocation(makeInput());
 
@@ -749,14 +479,13 @@ describe('fetchCurrentAirQualityForLocation — normalization', () => {
   });
 
   it('malformed normalization input → NORMALIZATION failure with the real normalizer issues', async () => {
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
-    const malformed = makeCurrentObservation({ dataTime: 'not-a-date' });
-    const current = resolvingCurrentProvider({ ok: true, observation: malformed });
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] }).provider,
+      resolvingCurrentProvider({
+        ok: true,
+        observation: makeCurrentObservation({ dataTime: 'not-a-date' }),
+      }).provider,
     );
 
     const result = await service.fetchCurrentAirQualityForLocation(makeInput());
@@ -769,12 +498,7 @@ describe('fetchCurrentAirQualityForLocation — normalization', () => {
   });
 
   it('success result exposes only ok/current — no stationName/TM/distance/raw observation', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+    const { service } = makeHappyPath();
 
     const result = await service.fetchCurrentAirQualityForLocation(makeInput());
 
@@ -783,181 +507,125 @@ describe('fetchCurrentAirQualityForLocation — normalization', () => {
 });
 
 // ---------------------------------------------------------------------------
-// H. Signal/options forwarding across all three providers.
+// G. Signal/options forwarding.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentAirQualityForLocation — signal/options', () => {
-  it('forwards the exact same options reference (and AbortSignal) to all three providers', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+  it('forwards the exact same options reference (and AbortSignal) to both providers', async () => {
+    const { service, nearby, current } = makeHappyPath();
+    const options = { signal: new AbortController().signal };
 
-    const options: AirKoreaLocationCurrentAirQualityOptions = {
-      signal: new AbortController().signal,
-    };
     await service.fetchCurrentAirQualityForLocation(makeInput(), options);
 
-    expect(tm.calls[0].options).toBe(options);
-    expect(nearby.calls[0].options).toBe(options);
-    expect(current.calls[0].options).toBe(options);
-    expect(tm.calls[0].options?.signal).toBe(options.signal);
-    expect(nearby.calls[0].options?.signal).toBe(options.signal);
-    expect(current.calls[0].options?.signal).toBe(options.signal);
+    expect(nearby.calls[0]!.options).toBe(options);
+    expect(current.calls[0]!.options).toBe(options);
+    expect(current.calls[0]!.options?.signal).toBe(options.signal);
   });
 
   it('omitted options stays exactly undefined at every provider call', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+    const { service, nearby, current } = makeHappyPath();
 
     await service.fetchCurrentAirQualityForLocation(makeInput());
 
-    expect(tm.fetchTmCoordinates.mock.calls[0][1]).toBeUndefined();
-    expect(nearby.fetchNearbyStations.mock.calls[0][1]).toBeUndefined();
-    expect(current.fetchCurrentAirQuality.mock.calls[0][1]).toBeUndefined();
+    expect(nearby.fetchNearbyStations.mock.calls[0]![1]).toBeUndefined();
+    expect(current.fetchCurrentAirQuality.mock.calls[0]![1]).toBeUndefined();
   });
 });
 
 // ---------------------------------------------------------------------------
-// I. Error propagation.
+// H. Unexpected throws/rejections are not swallowed.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentAirQualityForLocation — error propagation', () => {
-  it('propagates a TM provider synchronous throw synchronously, running no downstream', () => {
-    const sentinel = new Error('TM_SYNC_THROW_SENTINEL');
-    const tm = tmProviderThatSyncThrows(sentinel);
+  it('propagates a projector throw synchronously, running no provider', () => {
+    const sentinel = new Error('projector threw');
     const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
+      () => {
+        throw sentinel;
+      },
       nearby.provider,
-      current.provider,
+      neverCurrentProvider().provider,
     );
 
-    let returned: unknown;
-    const caught = captureSynchronousError(() => {
-      returned = service.fetchCurrentAirQualityForLocation(makeInput());
+    expect(
+      captureSynchronousError(() => service.fetchCurrentAirQualityForLocation(makeInput())),
+    ).toBe(sentinel);
+    expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
+  });
+
+  it('propagates a nearby-station provider synchronous throw synchronously', () => {
+    const sentinel = new Error('nearby threw');
+    const fetchNearbyStations = vi.fn((): Promise<AirKoreaNearbyStationProviderResult> => {
+      throw sentinel;
     });
+    const service = createAirKoreaLocationCurrentAirQualityService(
+      createProjectorStub().projector,
+      { fetchNearbyStations },
+      neverCurrentProvider().provider,
+    );
 
-    expect(caught).toBe(sentinel);
-    expect(returned).toBeUndefined();
-    expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
+    expect(
+      captureSynchronousError(() => service.fetchCurrentAirQualityForLocation(makeInput())),
+    ).toBe(sentinel);
   });
 
-  it('propagates a TM provider Promise rejection as the same rejection reason', async () => {
-    const sentinel = new Error('TM_REJECTION_SENTINEL');
-    const tm = tmProviderThatRejects(sentinel);
-    const nearby = neverNearbyProvider();
+  it('propagates a nearby-station provider rejection as the same reason, running no current provider', async () => {
+    const sentinel = new Error('nearby rejected');
     const current = neverCurrentProvider();
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
+      createProjectorStub().projector,
+      { fetchNearbyStations: vi.fn(() => Promise.reject(sentinel)) },
       current.provider,
     );
 
-    await expect(
-      service.fetchCurrentAirQualityForLocation(makeInput()),
-    ).rejects.toBe(sentinel);
-    expect(nearby.fetchNearbyStations).not.toHaveBeenCalled();
+    await expect(service.fetchCurrentAirQualityForLocation(makeInput())).rejects.toBe(sentinel);
     expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
   });
 
-  it('propagates a nearby-station provider rejection as a rejection, running no current provider', async () => {
-    const sentinel = new Error('NEARBY_REJECTION_SENTINEL');
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = nearbyProviderThatRejects(sentinel);
-    const current = neverCurrentProvider();
+  it('propagates a current-provider rejection as the same reason (not swallowed)', async () => {
+    const sentinel = new Error('current rejected');
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] }).provider,
+      { fetchCurrentAirQuality: vi.fn(() => Promise.reject(sentinel)) },
     );
 
-    await expect(
-      service.fetchCurrentAirQualityForLocation(makeInput()),
-    ).rejects.toBe(sentinel);
-    expect(current.fetchCurrentAirQuality).not.toHaveBeenCalled();
-  });
-
-  it('propagates a current-provider rejection as the same rejection reason (not swallowed)', async () => {
-    const sentinel = new Error('CURRENT_REJECTION_SENTINEL');
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations: [makeStationCandidate()] });
-    const fetchCurrentAirQuality = vi.fn(() => Promise.reject(sentinel));
-    const currentProvider: AirKoreaCurrentAirQualityProvider = { fetchCurrentAirQuality };
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      currentProvider,
-    );
-
-    await expect(
-      service.fetchCurrentAirQualityForLocation(makeInput()),
-    ).rejects.toBe(sentinel);
+    await expect(service.fetchCurrentAirQualityForLocation(makeInput())).rejects.toBe(sentinel);
   });
 });
 
 // ---------------------------------------------------------------------------
-// J. Purity — no mutation of input, provider results, or candidate arrays.
+// I. Purity.
 // ---------------------------------------------------------------------------
 
 describe('fetchCurrentAirQualityForLocation — purity', () => {
   it('does not mutate the caller input location', async () => {
-    const { tm, nearby, current } = makeHappyPathProviders();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
+    const { service } = makeHappyPath();
+    const location = Object.freeze(makeLocation());
+    const snapshot = { ...location };
 
-    const input = makeInput();
-    const snapshot = JSON.stringify(input);
+    const result: AirKoreaLocationCurrentAirQualityResult =
+      await service.fetchCurrentAirQualityForLocation({ location });
 
-    await service.fetchCurrentAirQualityForLocation(input);
-
-    expect(JSON.stringify(input)).toBe(snapshot);
-  });
-
-  it('does not mutate the TM candidate array or its elements', async () => {
-    // Two fully-matching candidates make this an AMBIGUOUS_TM_COORDINATE case, so the nearby-station
-    // provider is never called — appropriate for asserting the TM candidate array is left untouched.
-    const candidates = [makeTmCandidate({ tmX: 1 }), makeTmCandidate({ tmX: 2 })];
-    const snapshot = JSON.stringify(candidates);
-    const tm = resolvingTmProvider({ ok: true, candidates });
-    const nearby = neverNearbyProvider();
-    const current = neverCurrentProvider();
-    const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
-    );
-
-    await service.fetchCurrentAirQualityForLocation(makeInput());
-
-    expect(JSON.stringify(candidates)).toBe(snapshot);
+    expect(result.ok).toBe(true);
+    expect(location).toEqual(snapshot);
   });
 
   it('does not mutate the nearby-station candidate array or its elements', async () => {
-    const stations = [makeStationCandidate({ stationName: 'B', distanceKm: 2 }), makeStationCandidate({ stationName: 'A', distanceKm: 1 })];
-    const snapshot = JSON.stringify(stations);
-    const tm = resolvingTmProvider({ ok: true, candidates: [makeTmCandidate()] });
-    const nearby = resolvingNearbyProvider({ ok: true, stations });
-    const current = resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() });
+    const stations = Object.freeze([
+      Object.freeze(makeStationCandidate({ stationName: 'Far', distanceKm: 9.9 })),
+      Object.freeze(makeStationCandidate({ stationName: 'Near', distanceKm: 0.5 })),
+    ]);
     const service = createAirKoreaLocationCurrentAirQualityService(
-      tm.provider,
-      nearby.provider,
-      current.provider,
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations }).provider,
+      resolvingCurrentProvider({ ok: true, observation: makeCurrentObservation() }).provider,
     );
 
-    await service.fetchCurrentAirQualityForLocation(makeInput());
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
 
-    expect(JSON.stringify(stations)).toBe(snapshot);
+    expect(result.ok).toBe(true);
+    expect(stations.map((station) => station.stationName)).toEqual(['Far', 'Near']);
   });
 });
