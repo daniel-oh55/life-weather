@@ -11,7 +11,10 @@ export default function RootLayout() {
   }, []);
 
   return (
-    <Stack>
+    // `statusBarStyle: 'dark'` is a declarative expo-router native-stack screen option (defaults to
+    // `light` on Android), not a mount effect — it renders no additional startup side effect beyond
+    // the single `useEffect` above.
+    <Stack screenOptions={{ statusBarStyle: 'dark' }}>
       <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
     </Stack>
   );

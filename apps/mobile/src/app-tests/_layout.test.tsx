@@ -109,6 +109,10 @@ describe('RootLayout call', () => {
     const element = RootLayout();
 
     expect(element.type).toBe(Stack);
+    // Dark status-bar content is declared for the current light UI via the native-stack
+    // `statusBarStyle` screen option (Android defaults to `light`), not via a new dependency or a
+    // second mount effect.
+    expect(element.props.screenOptions).toEqual({ statusBarStyle: 'dark' });
     // The root Stack declares only the "(tabs)" screen (header hidden, so the Tabs navigator owns
     // its own headers). "locations" is intentionally left undeclared, so it keeps Expo Router's
     // default Stack screen behavior (including the existing back navigation) unchanged.
