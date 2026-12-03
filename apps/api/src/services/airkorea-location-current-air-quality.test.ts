@@ -461,6 +461,265 @@ describe('fetchCurrentAirQualityForLocation — closest station', () => {
 });
 
 // ---------------------------------------------------------------------------
+// E2. Next-station fallback.
+// ---------------------------------------------------------------------------
+
+describe('fetchCurrentAirQualityForLocation — next-station fallback', () => {
+  /** What a station in "통신장애" reports: a normal answer with every measurement missing. */
+  function makeOutOfServiceObservation(
+    overrides: Partial<AirKoreaCurrentAirQualityProviderSuccess> = {},
+  ): AirKoreaCurrentAirQualityProviderSuccess {
+    return makeCurrentObservation({
+      pm10Value: '-',
+      pm25Value: '-',
+      o3Value: '-',
+      khaiValue: '-',
+      khaiGrade: null,
+      pm10Grade: null,
+      pm25Grade: null,
+      o3Grade: null,
+      ...overrides,
+    });
+  }
+
+  const NEAREST = makeStationCandidate({ stationName: '중구', distanceKm: 0.8 });
+  const SECOND = makeStationCandidate({ stationName: '종로', distanceKm: 1.3 });
+  const THIRD = makeStationCandidate({ stationName: '청계천로', distanceKm: 1.5 });
+
+  /** A service whose measurement answer is decided per station name. */
+  function makeServiceWithStations(
+    stations: readonly AirKoreaNearbyStationCandidate[],
+    answers: Readonly<Record<string, AirKoreaCurrentAirQualityProviderResult>>,
+  ) {
+    const current = createCurrentProviderStub((request) => {
+      const answer = answers[request.stationName];
+      if (answer === undefined) {
+        throw new Error(`test setup: no answer scripted for station ${request.stationName}`);
+      }
+      return answer;
+    });
+    const service = createAirKoreaLocationCurrentAirQualityService(
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations }).provider,
+      current.provider,
+    );
+    return { service, current };
+  }
+
+  function askedStations(current: { readonly calls: readonly RecordedCall<AirKoreaCurrentAirQualityRequest>[] }) {
+    return current.calls.map((call) => call.request.stationName);
+  }
+
+  it('fixture: an out-of-service answer normalizes to a success with no PM value', async () => {
+    const { service } = makeServiceWithStations([NEAREST], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.current.pm10MicrogramsPerCubicMeter).toBeNull();
+      expect(result.current.pm25MicrogramsPerCubicMeter).toBeNull();
+    }
+  });
+
+  it('uses the next station when the closest one reports no PM value', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+      종로: { ok: true, observation: makeCurrentObservation({ pm10Value: '40', pm25Value: '23' }) },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로']);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.current.pm10MicrogramsPerCubicMeter).toBe(40);
+      expect(result.current.pm25MicrogramsPerCubicMeter).toBe(23);
+    }
+  });
+
+  it('goes on to the third station when the first two report no PM value', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+      종로: { ok: true, observation: makeOutOfServiceObservation() },
+      청계천로: { ok: true, observation: makeCurrentObservation({ pm10Value: '45', pm25Value: '27' }) },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로', '청계천로']);
+    expect(result.ok && result.current.pm10MicrogramsPerCubicMeter).toBe(45);
+  });
+
+  it('walks the stations nearest first, whatever order upstream listed them in', async () => {
+    const { service, current } = makeServiceWithStations([THIRD, NEAREST, SECOND], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+      종로: { ok: true, observation: makeOutOfServiceObservation() },
+      청계천로: { ok: true, observation: makeCurrentObservation() },
+    });
+
+    await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로', '청계천로']);
+  });
+
+  it('keeps the closest station when it has a PM10 value but no PM2.5 value', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND], {
+      중구: {
+        ok: true,
+        observation: makeCurrentObservation({ pm10Value: '31', pm25Value: '-', pm25Grade: null }),
+      },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구']);
+    expect(result.ok && result.current.pm10MicrogramsPerCubicMeter).toBe(31);
+    expect(result.ok && result.current.pm25MicrogramsPerCubicMeter).toBeNull();
+  });
+
+  it('keeps the closest station when it has a PM2.5 value but no PM10 value', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND], {
+      중구: {
+        ok: true,
+        observation: makeCurrentObservation({ pm10Value: '-', pm10Grade: null, pm25Value: '18' }),
+      },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구']);
+    expect(result.ok && result.current.pm25MicrogramsPerCubicMeter).toBe(18);
+  });
+
+  it('returns the closest station answer when no station has a PM value', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD], {
+      중구: { ok: true, observation: makeOutOfServiceObservation({ dataTime: '2020-11-25 13:00' }) },
+      종로: { ok: true, observation: makeOutOfServiceObservation({ dataTime: '2020-11-25 12:00' }) },
+      청계천로: { ok: true, observation: makeOutOfServiceObservation({ dataTime: '2020-11-25 11:00' }) },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로', '청계천로']);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.current.measuredAt).toBe('2020-11-25T13:00:00+09:00');
+      expect(result.current.pm10MicrogramsPerCubicMeter).toBeNull();
+    }
+  });
+
+  it('asks at most three stations even if upstream lists more', async () => {
+    const fourth = makeStationCandidate({ stationName: '네번째', distanceKm: 2.4 });
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD, fourth], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+      종로: { ok: true, observation: makeOutOfServiceObservation() },
+      청계천로: { ok: true, observation: makeOutOfServiceObservation() },
+      네번째: { ok: true, observation: makeCurrentObservation() },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로', '청계천로']);
+    expect(result.ok && result.current.pm10MicrogramsPerCubicMeter).toBeNull();
+  });
+
+  it('does not ask another station when the closest station request itself fails', async () => {
+    const error: AirKoreaCurrentAirQualityProviderError = { kind: 'TIMEOUT' };
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD], {
+      중구: { ok: false, error },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구']);
+    expect(result).toEqual({ ok: false, stage: 'CURRENT_PROVIDER', error });
+    expect((result as { error: unknown }).error).toBe(error);
+  });
+
+  it('stops at a failed request to the next station and returns the closest station answer', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+      종로: { ok: false, error: { kind: 'NETWORK_ERROR' } },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로']);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.current.measuredAt).toBe('2020-11-25T13:00:00+09:00');
+      expect(result.current.pm10MicrogramsPerCubicMeter).toBeNull();
+    }
+  });
+
+  it('uses the next station when the closest station answer cannot be normalized', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND], {
+      중구: { ok: true, observation: makeCurrentObservation({ dataTime: 'not-a-date' }) },
+      종로: { ok: true, observation: makeCurrentObservation({ pm10Value: '40' }) },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로']);
+    expect(result.ok && result.current.pm10MicrogramsPerCubicMeter).toBe(40);
+  });
+
+  it('returns the closest station normalization failure when no station has a PM value', async () => {
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND, THIRD], {
+      중구: { ok: true, observation: makeCurrentObservation({ dataTime: 'not-a-date' }) },
+      종로: { ok: true, observation: makeOutOfServiceObservation() },
+      청계천로: { ok: true, observation: makeOutOfServiceObservation() },
+    });
+
+    const result = await service.fetchCurrentAirQualityForLocation(makeInput());
+
+    expect(askedStations(current)).toEqual(['중구', '종로', '청계천로']);
+    expect(result).toEqual({
+      ok: false,
+      stage: 'NORMALIZATION',
+      issues: [{ field: 'measuredAt', reason: 'INVALID' }],
+    });
+  });
+
+  it('forwards the same options reference to every station request', async () => {
+    const options: AirKoreaLocationCurrentAirQualityOptions = {
+      signal: new AbortController().signal,
+    };
+    const { service, current } = makeServiceWithStations([NEAREST, SECOND], {
+      중구: { ok: true, observation: makeOutOfServiceObservation() },
+      종로: { ok: true, observation: makeCurrentObservation() },
+    });
+
+    await service.fetchCurrentAirQualityForLocation(makeInput(), options);
+
+    expect(current.calls).toHaveLength(2);
+    for (const call of current.calls) {
+      expect(call.options).toBe(options);
+    }
+  });
+
+  it('propagates a rejection from a later station request as the same reason', async () => {
+    const reason = new Error('second station exploded');
+    const current = createCurrentProviderStub((request) => {
+      if (request.stationName === '중구') {
+        return { ok: true, observation: makeOutOfServiceObservation() };
+      }
+      return Promise.reject(reason);
+    });
+    const service = createAirKoreaLocationCurrentAirQualityService(
+      createProjectorStub().projector,
+      resolvingNearbyProvider({ ok: true, stations: [NEAREST, SECOND] }).provider,
+      current.provider,
+    );
+
+    await expect(service.fetchCurrentAirQualityForLocation(makeInput())).rejects.toBe(reason);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // F. Normalization.
 // ---------------------------------------------------------------------------
 
