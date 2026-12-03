@@ -144,9 +144,15 @@ interface KmaForecastRequest {
 
 ```text
 pageNo    = 1
-numOfRows = 1000
+numOfRows = 2000
 dataType  = JSON
 ```
+
+`numOfRows`는 2026-12-03에 1000에서 2000으로 올렸습니다. 예보 기간이 가장 긴 17시 발표분은
+1,052행(시간 87개 × 항목 12개 + 최저·최고기온 8행), 20시 발표분은 계산상 1,016행이어서 1,000행으로는 한
+번에 다 받지 못했습니다. Provider는 일부만 온 응답을 `INCOMPLETE_PAGE`로 거부하고 이 오류는 직전
+발표분으로 대체하는 조건이 아니므로, 매일 17:10~23:10에 시간별·일별 예보가 통째로 비었습니다.
+실제 호출로 확인: `numOfRows=2000` 요청에 17시 발표분 1,052행이 한 번에 왔습니다(약 140KB).
 
 이유: downstream slot grouping에 필요한 한 발표분의 전체 category 확보, 임의 pagination으로 인한
 불완전 데이터 방지, JSON response boundary와 일치.

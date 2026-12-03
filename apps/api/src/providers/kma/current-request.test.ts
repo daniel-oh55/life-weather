@@ -51,7 +51,7 @@ describe('buildKmaCurrentObservationRequestUrl — query parameters', () => {
     const params = url.searchParams;
     expect(params.get('ServiceKey')).toBe(FAKE_KEY);
     expect(params.get('pageNo')).toBe('1');
-    expect(params.get('numOfRows')).toBe('1000');
+    expect(params.get('numOfRows')).toBe('2000');
     expect(params.get('dataType')).toBe('JSON');
     expect(params.get('base_date')).toBe('20260716');
     expect(params.get('base_time')).toBe('0500');

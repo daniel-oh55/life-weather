@@ -783,7 +783,7 @@ function successBody(
       body: {
         dataType: 'JSON',
         pageNo: 1,
-        numOfRows: 1000,
+        numOfRows: 2000,
         totalCount: options.totalCount ?? items.length,
         items: { item: items },
       },
@@ -1061,7 +1061,7 @@ describe('createKmaScheduledCurrentObservationCompositionFromEnv — full succes
     expect(url.searchParams.get('nx')).toBe('60');
     expect(url.searchParams.get('ny')).toBe('127');
     expect(url.searchParams.get('pageNo')).toBe('1');
-    expect(url.searchParams.get('numOfRows')).toBe('1000');
+    expect(url.searchParams.get('numOfRows')).toBe('2000');
     expect(url.searchParams.get('dataType')).toBe('JSON');
     expect(url.searchParams.get('ServiceKey')).toBe(FAKE_KMA_SERVICE_KEY);
 

@@ -278,7 +278,7 @@ function successBody(items: readonly unknown[], options: { totalCount?: number }
       body: {
         dataType: 'JSON',
         pageNo: 1,
-        numOfRows: 1000,
+        numOfRows: 2000,
         totalCount: options.totalCount ?? items.length,
         items: { item: items },
       },

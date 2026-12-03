@@ -3,7 +3,7 @@
  * mapping, and deterministic URL construction for the 공공데이터포털 endpoint.
  *
  * The caller supplies only the *varying* request fields (product, base issuance, grid point). The
- * fixed query parameters that this provider always sends — `pageNo=1`, `numOfRows=1000`,
+ * fixed query parameters that this provider always sends — `pageNo=1`, `numOfRows=2000`,
  * `dataType=JSON` — are internal constants a caller cannot override, so every fetch retrieves one
  * complete forecast issuance as JSON (the shape the PR #4 response boundary expects). See
  * `docs/kma-http-provider.md` for the official-source evidence behind the endpoint and parameters.
@@ -46,7 +46,21 @@ export const KMA_BASE_URL =
 
 /** Fixed pagination/format the provider always sends (a caller cannot change these). */
 export const KMA_FIXED_PAGE_NO = 1;
-export const KMA_FIXED_NUM_OF_ROWS = 1000;
+/**
+ * Rows requested per forecast call. One call must hold one complete issuance, because the provider
+ * does not paginate and rejects a partial page as `INCOMPLETE_PAGE`.
+ *
+ * The largest 단기예보 issuance is the 17:00 one, whose forecast period is the longest. A live check
+ * on 2026-12-03 returned `totalCount` 1052 for it (87 hourly slots × 12 categories + 8 TMN/TMX
+ * rows), all in one page when 2000 rows were requested. The previous value, 1000, was below that,
+ * so every 17:00 and 20:00 issuance (1016 rows by the same arithmetic) was rejected and the response had no hourly or
+ * daily forecast from about 17:10 to 23:10 each day. 2000 leaves room for the period to grow;
+ * the response is about 140 KB, far below the provider's size cap.
+ *
+ * The 초단기실황 request (`current-request.ts`) sends the same value; one observation is eight
+ * rows, so the larger page changes nothing there.
+ */
+export const KMA_FIXED_NUM_OF_ROWS = 2000;
 export const KMA_FIXED_DATA_TYPE = 'JSON';
 
 /**
