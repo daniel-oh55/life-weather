@@ -252,21 +252,31 @@ export default function DetailsScreen() {
 
                   return (
                     <View style={styles.section}>
-                      <View style={styles.subsection}>
-                        <View style={styles.sectionHeaderRow}>
-                          <Text style={styles.sectionGlyph}>{ALERT_GLYPH}</Text>
-                          <Text accessibilityRole="header" style={styles.sectionTitle}>
-                            기상특보
-                          </Text>
-                        </View>
-                        {details.alerts.status === 'AVAILABLE' ? (
-                          <View style={styles.section}>{details.alerts.cards.map(renderAlertCard)}</View>
-                        ) : (
-                          <View style={styles.card}>
-                            <Text style={styles.cardBody}>{details.alerts.message}</Text>
+                      {/*
+                        The alerts section appears only when the response actually carries the
+                        alerts section (alerts present, or an explicit "none in effect"). While the
+                        server does not provide alerts at all, the section is left out entirely
+                        rather than showing a permanent "could not provide" message.
+                      */}
+                      {details.alerts.status !== 'UNAVAILABLE' ? (
+                        <View style={styles.subsection}>
+                          <View style={styles.sectionHeaderRow}>
+                            <Text style={styles.sectionGlyph}>{ALERT_GLYPH}</Text>
+                            <Text accessibilityRole="header" style={styles.sectionTitle}>
+                              기상특보
+                            </Text>
                           </View>
-                        )}
-                      </View>
+                          {details.alerts.status === 'AVAILABLE' ? (
+                            <View style={styles.section}>
+                              {details.alerts.cards.map(renderAlertCard)}
+                            </View>
+                          ) : (
+                            <View style={styles.card}>
+                              <Text style={styles.cardBody}>{details.alerts.message}</Text>
+                            </View>
+                          )}
+                        </View>
+                      ) : null}
 
                       <View style={styles.subsection}>
                         <Text accessibilityRole="header" style={styles.sectionTitle}>

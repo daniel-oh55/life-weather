@@ -787,3 +787,175 @@ describe('pure barrel', () => {
     expect('mobileWeatherQueryStore' in barrel).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Request time limit — a stalled request ends as a retryable NETWORK error.
+// ---------------------------------------------------------------------------
+
+describe('request time limit', () => {
+  const TIMEOUT = 15_000;
+
+  /** Fake timers: records every scheduled callback so a test fires or inspects them explicitly. */
+  function fakeTimers() {
+    let nextHandle = 1;
+    const pending = new Map<number, { readonly callback: () => void; readonly ms: number }>();
+    return {
+      timers: {
+        setTimeout: (callback: () => void, ms: number): unknown => {
+          const handle = nextHandle;
+          nextHandle += 1;
+          pending.set(handle, { callback, ms });
+          return handle;
+        },
+        clearTimeout: (handle: unknown): void => {
+          pending.delete(handle as number);
+        },
+      },
+      pending,
+      /** Fire every timer that is still pending, as if its time had elapsed. */
+      fireAll: (): void => {
+        const callbacks = [...pending.values()].map((entry) => entry.callback);
+        pending.clear();
+        for (const callback of callbacks) {
+          callback();
+        }
+      },
+    };
+  }
+
+  function setupWithTimeout() {
+    const fetchWeather = vi.fn();
+    const client: WeatherApiClient = {
+      fetchWeather: fetchWeather as WeatherApiClient['fetchWeather'],
+    };
+    const clock = fakeTimers();
+    const store = createMobileWeatherQueryStore({
+      client,
+      requestTimeoutMilliseconds: TIMEOUT,
+      timers: clock.timers,
+    });
+    return { store, fetchWeather, clock };
+  }
+
+  it('starts exactly one timer per request, for the configured duration', () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    fetchWeather.mockReturnValue(createDeferred<WeatherApiResult>().promise);
+
+    expect(clock.pending.size).toBe(0);
+    store.request(requestForLocation('a'));
+
+    expect(clock.pending.size).toBe(1);
+    expect([...clock.pending.values()][0]!.ms).toBe(TIMEOUT);
+  });
+
+  it('aborts a stalled request and publishes ERROR/NETWORK when the limit passes', () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    fetchWeather.mockReturnValue(createDeferred<WeatherApiResult>().promise);
+    store.request(requestForLocation('a'));
+    const signal = signalFromCall(fetchWeather, 0);
+    expect(signal.aborted).toBe(false);
+
+    clock.fireAll();
+
+    expect(signal.aborted).toBe(true);
+    expect(store.getSnapshot()).toEqual({ status: 'ERROR', locationId: 'a', presentation: 'NETWORK' });
+  });
+
+  it('ignores the timed-out request when it settles afterwards, even with a success', async () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    const deferred = createDeferred<WeatherApiResult>();
+    fetchWeather.mockReturnValue(deferred.promise);
+    const request = requestForLocation('a');
+    store.request(request);
+    clock.fireAll();
+
+    deferred.resolve(successResultFor(request));
+    await deferred.promise;
+    await Promise.resolve();
+
+    expect(store.getSnapshot()).toEqual({ status: 'ERROR', locationId: 'a', presentation: 'NETWORK' });
+  });
+
+  it('lets the user retry after a timeout, with a fresh request and a fresh timer', async () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    const request = requestForLocation('a');
+    fetchWeather.mockReturnValueOnce(createDeferred<WeatherApiResult>().promise);
+    store.request(request);
+    clock.fireAll();
+
+    const second = createDeferred<WeatherApiResult>();
+    fetchWeather.mockReturnValueOnce(second.promise);
+    store.retry();
+
+    expect(fetchWeather).toHaveBeenCalledTimes(2);
+    expect(store.getSnapshot()).toEqual({ status: 'LOADING', locationId: 'a' });
+    expect(clock.pending.size).toBe(1);
+
+    second.resolve(successResultFor(request));
+    await second.promise;
+    await Promise.resolve();
+
+    expect(store.getSnapshot().status).toBe('SUCCESS');
+    expect(clock.pending.size).toBe(0);
+  });
+
+  it('clears the timer when the request settles in time, so it can never fire later', async () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    const deferred = createDeferred<WeatherApiResult>();
+    fetchWeather.mockReturnValue(deferred.promise);
+    const request = requestForLocation('a');
+    store.request(request);
+
+    deferred.resolve(successResultFor(request));
+    await deferred.promise;
+    await Promise.resolve();
+
+    expect(clock.pending.size).toBe(0);
+    expect(store.getSnapshot().status).toBe('SUCCESS');
+  });
+
+  it('replaces the timer when a request is superseded, and clears it on reset', () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    fetchWeather.mockReturnValue(createDeferred<WeatherApiResult>().promise);
+
+    store.request(requestForLocation('a'));
+    const firstHandle = [...clock.pending.keys()][0];
+    store.request(requestForLocation('b'));
+
+    // Only the newer request's timer remains.
+    expect(clock.pending.size).toBe(1);
+    expect([...clock.pending.keys()][0]).not.toBe(firstHandle);
+
+    store.reset();
+    expect(clock.pending.size).toBe(0);
+    expect(store.getSnapshot()).toEqual({ status: 'IDLE' });
+  });
+
+  it('a superseded request timing out late cannot disturb the newer request', () => {
+    const { store, fetchWeather, clock } = setupWithTimeout();
+    fetchWeather.mockReturnValue(createDeferred<WeatherApiResult>().promise);
+    store.request(requestForLocation('a'));
+    const staleCallback = [...clock.pending.values()][0]!.callback;
+    store.request(requestForLocation('b'));
+
+    // Simulate a timer implementation that fires a callback even though it was cleared.
+    staleCallback();
+
+    expect(store.getSnapshot()).toEqual({ status: 'LOADING', locationId: 'b' });
+    expect(signalFromCall(fetchWeather, 1).aborted).toBe(false);
+  });
+
+  it('starts no timer at all when no time limit is configured', () => {
+    const fetchWeather = vi.fn().mockReturnValue(createDeferred<WeatherApiResult>().promise);
+    const clock = fakeTimers();
+    const store = createMobileWeatherQueryStore({
+      client: { fetchWeather: fetchWeather as WeatherApiClient['fetchWeather'] },
+      timers: clock.timers,
+    });
+
+    store.request(requestForLocation('a'));
+
+    expect(clock.pending.size).toBe(0);
+    expect(store.getSnapshot()).toEqual({ status: 'LOADING', locationId: 'a' });
+  });
+});

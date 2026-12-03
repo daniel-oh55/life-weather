@@ -321,7 +321,7 @@ function pressables(root: unknown): ElementLike[] {
   return collected;
 }
 
-/** The persistent 시간별/주간 view segments, in display order. */
+/** The persistent 시간별/일별 view segments, in display order. */
 function viewSegments(root: unknown): ElementLike[] {
   return pressables(root).filter((element) => element.props.accessibilityRole === 'tab');
 }
@@ -1274,7 +1274,7 @@ describe('horizontal timeline axis', () => {
 
     expect(inside).not.toContain('예보');
     expect(inside).not.toContain('시간별');
-    expect(inside).not.toContain('주간');
+    expect(inside).not.toContain('일별');
     expect(viewSegments(timelineScrollView(element))).toHaveLength(0);
     expect(switchers(timelineScrollView(element))).toHaveLength(0);
     expect(switchers(element)).toHaveLength(1);
@@ -1772,7 +1772,7 @@ describe('forecast view selection', () => {
     expect(texts(element)).not.toContain('시간');
   });
 
-  it('offers exactly the two 시간별/주간 segments in every saved-location state', async () => {
+  it('offers exactly the two 시간별/일별 segments in every saved-location state', async () => {
     for (const snapshot of [
       notStartedSnapshot(),
       loadingSnapshot(),
@@ -1786,7 +1786,7 @@ describe('forecast view selection', () => {
       const segments = viewSegments(render());
       expect(segments.map((element) => element.props.accessibilityLabel)).toEqual([
         '시간별 예보',
-        '주간 예보',
+        '일별 예보',
       ]);
     }
   });
@@ -1796,7 +1796,7 @@ describe('forecast view selection', () => {
     expect(selectedSegmentLabels(hourly.element)).toEqual(['시간별 예보']);
 
     const weekly = await renderForecast('weekly');
-    expect(selectedSegmentLabels(weekly.element)).toEqual(['주간 예보']);
+    expect(selectedSegmentLabels(weekly.element)).toEqual(['일별 예보']);
   });
 
   it('gives every segment an interactive height of at least 48dp', async () => {
@@ -1807,10 +1807,10 @@ describe('forecast view selection', () => {
     }
   });
 
-  it('replaces to the weekly URL — never pushes — when 주간 is selected', async () => {
+  it('replaces to the weekly URL — never pushes — when 일별 is selected', async () => {
     const { element } = await renderForecast(undefined);
 
-    press(pressableByLabel(element, '주간 예보'));
+    press(pressableByLabel(element, '일별 예보'));
 
     expect(routerMock.replace).toHaveBeenCalledTimes(1);
     expect(routerMock.replace).toHaveBeenCalledWith('/hourly?view=weekly');
@@ -1830,7 +1830,7 @@ describe('forecast view selection', () => {
   it('re-selecting the already-active view is harmless and still only replaces', async () => {
     const { element } = await renderForecast('weekly');
 
-    press(pressableByLabel(element, '주간 예보'));
+    press(pressableByLabel(element, '일별 예보'));
 
     expect(routerMock.replace).toHaveBeenCalledTimes(1);
     expect(routerMock.replace).toHaveBeenCalledWith('/hourly?view=weekly');
@@ -1841,7 +1841,7 @@ describe('forecast view selection', () => {
     const savedLocationReads = useMobileSavedLocationsMock.mock.calls.length;
     const weatherQueryReads = useMobileWeatherQueryMock.mock.calls.length;
 
-    press(pressableByLabel(element, '주간 예보'));
+    press(pressableByLabel(element, '일별 예보'));
     press(pressableByLabel(element, '시간별 예보'));
 
     expect(mobileWeatherQueryStoreMock.retry).toHaveBeenCalledTimes(0);
@@ -2141,7 +2141,7 @@ describe('weekly SUCCESS with empty daily', () => {
   it('shows the no-weekly-data copy with the region switcher and no retry control', async () => {
     const { snapshot, element } = await renderForecast('weekly', []);
 
-    expect(texts(element)).toContain('표시할 주간 예보가 없습니다.');
+    expect(texts(element)).toContain('표시할 일별 예보가 없습니다.');
     expectSingleSwitcher(element, snapshot);
     expect(contentPressables(element)).toHaveLength(0);
   });
@@ -2159,7 +2159,7 @@ describe('weekly SUCCESS with empty daily', () => {
   it('still shows the hourly timeline in the default view for the same response', async () => {
     const { element } = await renderForecast(undefined, []);
 
-    expect(texts(element)).not.toContain('표시할 주간 예보가 없습니다.');
+    expect(texts(element)).not.toContain('표시할 일별 예보가 없습니다.');
     expect(horizontalScrollViews(element)).toHaveLength(1);
   });
 });

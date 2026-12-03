@@ -803,7 +803,7 @@ describe('READY + SUCCESS section order and content', () => {
     useMobileSavedLocationsMock.mockReturnValue(readySnapshot([savedLocationRecord('a', 0)], 'a'));
     useMobileWeatherQueryMock.mockReturnValue(successQuery('a', successResponse('a')));
     createMobileWeatherDetailsMock.mockReturnValue({
-      alerts: unavailableAlertsPresentation(),
+      alerts: noneAlertsPresentation(),
       current: unavailableCurrentPresentation(),
     });
     const render = await loadScreen();
@@ -811,16 +811,22 @@ describe('READY + SUCCESS section order and content', () => {
     expect(headerTexts(render())).toEqual(expect.arrayContaining(['기상특보', '현재 관측']));
   });
 
-  it('shows the alert UNAVAILABLE message', async () => {
+  it('leaves the alerts section out entirely while alerts are UNAVAILABLE', async () => {
     useMobileSavedLocationsMock.mockReturnValue(readySnapshot([savedLocationRecord('a', 0)], 'a'));
     useMobileWeatherQueryMock.mockReturnValue(successQuery('a', successResponse('a')));
     createMobileWeatherDetailsMock.mockReturnValue({
       alerts: unavailableAlertsPresentation(),
-      current: unavailableCurrentPresentation(),
+      current: availableCurrentPresentation(),
     });
     const render = await loadScreen();
+    const element = render();
 
-    expect(texts(render())).toContain('기상특보 정보를 제공하지 못했습니다.');
+    // No header, no "could not provide" message: the server does not supply alerts yet, and a
+    // permanent failure line at the top of the screen would read as a broken app.
+    expect(headerTexts(element)).not.toContain('기상특보');
+    expect(texts(element)).not.toContain('기상특보 정보를 제공하지 못했습니다.');
+    // The rest of the screen is unaffected.
+    expect(headerTexts(element)).toContain('현재 관측');
   });
 
   it('shows the alert NONE message', async () => {

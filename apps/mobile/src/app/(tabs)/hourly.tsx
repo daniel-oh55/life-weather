@@ -68,7 +68,7 @@ interface ForecastViewOption {
 /** The two segmented-control options, in display order. */
 const FORECAST_VIEW_OPTIONS: readonly ForecastViewOption[] = [
   { view: 'hourly', label: '시간별', href: '/hourly' },
-  { view: 'weekly', label: '주간', href: '/hourly?view=weekly' },
+  { view: 'weekly', label: '일별', href: '/hourly?view=weekly' },
 ];
 
 /**
@@ -827,7 +827,7 @@ export default function HourlyScreen() {
               activeView === 'weekly' ? (
                 weatherQuery.data.data.daily.length === 0 ? (
                   <View style={styles.card}>
-                    <Text style={styles.cardBody}>표시할 주간 예보가 없습니다.</Text>
+                    <Text style={styles.cardBody}>표시할 일별 예보가 없습니다.</Text>
                   </View>
                 ) : (
                   renderWeekly(weatherQuery.data.data.daily)

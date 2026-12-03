@@ -29,7 +29,15 @@ const baseUrl = process.env.EXPO_PUBLIC_API_BASE_URL ?? '';
 
 const client = createWeatherApiClient({ baseUrl });
 
+/**
+ * How long the app waits for one weather request before giving up with a retryable error. The
+ * server answers in one to three seconds when its upstreams are healthy and bounds its own work, so
+ * this only ends a request that is stuck on the connection itself.
+ */
+export const MOBILE_WEATHER_REQUEST_TIMEOUT_MILLISECONDS = 15_000;
+
 /** The single production {@link MobileWeatherQueryStore} for the app runtime. */
 export const mobileWeatherQueryStore: MobileWeatherQueryStore = createMobileWeatherQueryStore({
   client,
+  requestTimeoutMilliseconds: MOBILE_WEATHER_REQUEST_TIMEOUT_MILLISECONDS,
 });
