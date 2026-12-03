@@ -325,18 +325,14 @@
  * 22. The PR #85 AirKorea **location current air-quality application service**
  *    (`createAirKoreaLocationCurrentAirQualityService`): the first application-layer component in the
  *    separate AirKorea provider namespace, connecting a `WeatherLocation` to a `CurrentAirQuality` by
- *    chaining the PR #84 administrative-name → TM-coordinate provider, the PR #83 TM-coordinate →
- *    nearby-station provider, and the PR #82 current-air-quality provider/normalizer — three
- *    independent boundaries none of which selects a candidate for the others. It supports only a
- *    Korean location with a non-null `adminArea1`/`adminArea3` (province/district-level locations with
- *    a `null` `adminArea3` fail closed as `UNSUPPORTED_ADMINISTRATIVE_LEVEL`, never guessing a child
- *    dong), resolves the PR #84 TM candidate by an **exact** `sidoName`/`sggName`/`umdName` match
- *    against the location's administrative fields (`sggName` skipped only when `adminArea2` is `null`;
- *    zero or multiple exact matches are `TM_COORDINATE_NOT_FOUND`/`AMBIGUOUS_TM_COORDINATE`, never
- *    `candidates[0]`), and selects the PR #83 station with the smallest `distanceKm` (a `stationName`
- *    ascending tie-break for equal distances, never upstream order). Execution is strictly
- *    sequential — TM lookup → candidate resolution → nearby-station lookup → closest-station selection
- *    → current-air-quality lookup → normalization — with **at most three** provider calls and no
+ *    projecting the location's own latitude/longitude onto AirKorea's TM plane
+ *    (`projectLatitudeLongitudeToAirKoreaTm`, no request) and chaining the PR #83 TM-coordinate →
+ *    nearby-station provider and the PR #82 current-air-quality provider/normalizer. It supports any
+ *    Korean location whose position the projection accepts — dong-, district- and city-level alike;
+ *    the administrative names are not used — and selects the PR #83 station with the smallest
+ *    `distanceKm` (a `stationName` ascending tie-break for equal distances, never upstream order).
+ *    Execution is strictly sequential — projection → nearby-station lookup → closest-station
+ *    selection → current-air-quality lookup → normalization — with **at most two** provider calls and no
  *    retry/fallback/cache. Every provider-stage failure carries that provider's own error **by exact
  *    reference**; `NORMALIZATION` reuses the existing PR #82 `normalizeAirKoreaCurrentAirQuality`
  *    verbatim. `options` (and any `AbortSignal`) is forwarded by exact reference to all three
@@ -384,6 +380,19 @@ export {
   type KmaHourlyForecastServiceOptions,
   type KmaHourlyForecastServiceResult,
 } from './kma-hourly-forecast.js';
+
+export {
+  projectLatitudeLongitudeToAirKoreaTm,
+  type AirKoreaTmCoordinate,
+  type AirKoreaTmProjectionInput,
+  type AirKoreaTmProjector,
+} from './airkorea-tm-projection.js';
+
+export {
+  createKmaDayAnchorHourlyFetcher,
+  type KmaDayAnchorHourlyFetcher,
+  type KmaDayAnchorHourlyInput,
+} from './kma-day-anchor-hourly.js';
 
 export {
   createKmaForecastRequestFactory,

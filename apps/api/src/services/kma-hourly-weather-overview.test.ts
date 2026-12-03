@@ -944,3 +944,116 @@ describe('derived daily section', () => {
     expect(spies.error).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// earlierHourly — an earlier issuance's hours complete "today" for the daily derivation only.
+// ---------------------------------------------------------------------------
+
+describe('assembleKmaHourlyWeatherOverview — earlierHourly completes today in daily', () => {
+  const TODAY = '2026-07-22';
+
+  /** The selected issuance at 14:00: only the hours from 15:00 on are still forecast for today. */
+  function remainingHoursOfToday(): HourlyForecast[] {
+    return makeCompleteDay(TODAY, {
+      15: { temperatureCelsius: 31, precipitationProbabilityPercent: 70, condition: 'RAIN' },
+      20: { temperatureCelsius: 24 },
+    }).slice(15);
+  }
+
+  /** The previous night's issuance: every hour of today, with its own (older) numbers. */
+  function anchorHoursOfToday(): HourlyForecast[] {
+    return makeCompleteDay(TODAY, {
+      5: { temperatureCelsius: 17 },
+      9: { precipitationProbabilityPercent: 40, condition: 'CLOUDY' },
+      15: { temperatureCelsius: 28, precipitationProbabilityPercent: 10 },
+      20: { temperatureCelsius: 35 },
+    });
+  }
+
+  it('leaves today out of daily when no earlier hours are supplied', () => {
+    const overview = assembleKmaHourlyWeatherOverview(
+      makePrimaryInput({ hourly: remainingHoursOfToday() }),
+    );
+
+    expect(overview.daily).toEqual([]);
+    expect(overview.missingSections).toContain('DAILY');
+  });
+
+  it('publishes today once the earlier hours fill the part of the day that has passed', () => {
+    const overview = assembleKmaHourlyWeatherOverview({
+      ...makePrimaryInput({ hourly: remainingHoursOfToday() }),
+      earlierHourly: anchorHoursOfToday(),
+    });
+
+    expect(overview.daily).toHaveLength(1);
+    const today = overview.daily[0]!;
+    expect(today.date).toBe(TODAY);
+    // Minimum comes from an hour only the earlier issuance has (05:00 → 17°).
+    expect(today.minimumTemperatureCelsius).toBe(17);
+    // Maximum is the selected issuance's 15:00 value (31°): the earlier issuance's 35° at 20:00 was
+    // replaced by the newer 24° and must not win.
+    expect(today.maximumTemperatureCelsius).toBe(31);
+    // 09:00 has passed, so the morning period comes from the earlier issuance; 15:00 is still ahead,
+    // so the afternoon period is the selected issuance's newer value.
+    expect(today.morning).toEqual({ condition: 'CLOUDY', precipitationProbabilityPercent: 40 });
+    expect(today.afternoon).toEqual({ condition: 'RAIN', precipitationProbabilityPercent: 70 });
+    expect(overview.missingSections).not.toContain('DAILY');
+    expect(overview.sources[0]!.sections).toEqual(['HOURLY', 'DAILY']);
+  });
+
+  it('keeps the overview hourly exactly as selected, never adding the earlier hours', () => {
+    const selected = remainingHoursOfToday();
+    const overview = assembleKmaHourlyWeatherOverview({
+      ...makePrimaryInput({ hourly: selected }),
+      earlierHourly: anchorHoursOfToday(),
+    });
+
+    expect(overview.hourly).toEqual(selected);
+    expect(overview.sources).toHaveLength(1);
+  });
+
+  it('still needs all 24 hours: earlier hours that leave a gap publish nothing for today', () => {
+    const withGap = anchorHoursOfToday().filter((_entry, hour) => hour !== 3);
+    const overview = assembleKmaHourlyWeatherOverview({
+      ...makePrimaryInput({ hourly: remainingHoursOfToday() }),
+      earlierHourly: withGap,
+    });
+
+    expect(overview.daily).toEqual([]);
+  });
+
+  it('treats an empty earlierHourly like an omitted one', () => {
+    const overview = assembleKmaHourlyWeatherOverview({
+      ...makePrimaryInput({ hourly: remainingHoursOfToday() }),
+      earlierHourly: [],
+    });
+
+    expect(overview.daily).toEqual([]);
+  });
+
+  it('does not mutate either list', () => {
+    const selected = deepFreeze(remainingHoursOfToday());
+    const earlier = deepFreeze(anchorHoursOfToday());
+
+    const overview = assembleKmaHourlyWeatherOverview({
+      ...makePrimaryInput({ hourly: selected }),
+      earlierHourly: earlier,
+    });
+
+    expect(overview.daily).toHaveLength(1);
+    expect(selected).toHaveLength(9);
+    expect(earlier).toHaveLength(24);
+  });
+
+  it('also completes later days the two issuances cover between them', () => {
+    const tomorrow = '2026-07-23';
+    const overview = assembleKmaHourlyWeatherOverview({
+      ...makePrimaryInput({
+        hourly: [...remainingHoursOfToday(), ...makeCompleteDay(tomorrow)],
+      }),
+      earlierHourly: anchorHoursOfToday(),
+    });
+
+    expect(overview.daily.map((day) => day.date)).toEqual([TODAY, tomorrow]);
+  });
+});

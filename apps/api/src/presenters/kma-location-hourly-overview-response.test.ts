@@ -829,3 +829,83 @@ describe('presentKmaLocationHourlyOverviewResponseV1 — exhaustive guard', () =
     >().not.toExtend<SupportedUnsupportedLocationFailure>();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Elapsed hourly slots are dropped relative to meta.generatedAt.
+// ---------------------------------------------------------------------------
+
+describe('presentKmaLocationHourlyOverviewResponseV1 — elapsed hourly slots', () => {
+  const SLOTS = [
+    '2026-07-22T12:00:00+09:00',
+    '2026-07-22T13:00:00+09:00',
+    '2026-07-22T14:00:00+09:00',
+    '2026-07-22T15:00:00+09:00',
+    '2026-07-22T16:00:00+09:00',
+  ] as const;
+
+  function presentedHourlyAt(generatedAt: string): string[] {
+    const result = makeSuccessResult(makePrimaryExecution(SLOTS.map((at) => makeHourly(at))));
+    const response = presentKmaLocationHourlyOverviewResponseV1(result, makeMeta({ generatedAt }));
+    if (!response.ok) {
+      throw new Error('expected a success response');
+    }
+    return response.data.hourly.map((entry) => entry.forecastAt);
+  }
+
+  it('keeps the slot for the hour in progress and everything after it', () => {
+    expect(presentedHourlyAt('2026-07-22T14:40:00+09:00')).toEqual([
+      '2026-07-22T14:00:00+09:00',
+      '2026-07-22T15:00:00+09:00',
+      '2026-07-22T16:00:00+09:00',
+    ]);
+  });
+
+  it('drops a slot exactly one hour old and keeps one that is a second younger', () => {
+    // At 15:00:00 sharp the 14:00 slot is exactly an hour old: the 15:00 slot takes over.
+    expect(presentedHourlyAt('2026-07-22T15:00:00+09:00')[0]).toBe('2026-07-22T15:00:00+09:00');
+    expect(presentedHourlyAt('2026-07-22T14:59:59+09:00')[0]).toBe('2026-07-22T14:00:00+09:00');
+  });
+
+  it('compares instants, not text: a UTC generatedAt trims the same KST slots', () => {
+    // 05:40Z is 14:40 KST.
+    expect(presentedHourlyAt('2026-07-22T05:40:00.000Z')).toEqual([
+      '2026-07-22T14:00:00+09:00',
+      '2026-07-22T15:00:00+09:00',
+      '2026-07-22T16:00:00+09:00',
+    ]);
+  });
+
+  it('drops nothing when every slot is still ahead', () => {
+    expect(presentedHourlyAt('2026-07-22T05:05:00+09:00')).toEqual([...SLOTS]);
+  });
+
+  it('returns an empty hourly list, still a valid success body, when every slot has elapsed', () => {
+    const result = makeSuccessResult(makePrimaryExecution(SLOTS.map((at) => makeHourly(at))));
+    const response = presentKmaLocationHourlyOverviewResponseV1(
+      result,
+      makeMeta({ generatedAt: '2026-07-23T09:00:00+09:00' }),
+    );
+
+    expect(weatherResponseV1.safeParse(response).success).toBe(true);
+    if (!response.ok) {
+      throw new Error('expected a success response');
+    }
+    expect(response.data.hourly).toEqual([]);
+  });
+
+  it('changes nothing but hourly, and leaves the internal overview untouched', () => {
+    const result = deepFreeze(
+      makeSuccessResult(makePrimaryExecution(SLOTS.map((at) => makeHourly(at)))),
+    );
+    const response = presentKmaLocationHourlyOverviewResponseV1(
+      result,
+      makeMeta({ generatedAt: '2026-07-22T14:40:00+09:00' }),
+    );
+    if (!response.ok || !result.ok) {
+      throw new Error('expected a success response');
+    }
+
+    expect({ ...response.data, hourly: [] }).toEqual({ ...result.overview, hourly: [] });
+    expect(result.overview.hourly).toHaveLength(SLOTS.length);
+  });
+});

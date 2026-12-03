@@ -1407,3 +1407,203 @@ describe('fetchHourlyWeatherOverviewForLocation — no logging', () => {
     expect(nowSpy).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Optional day-anchor fetcher — earlier hours for today's daily entry.
+// ---------------------------------------------------------------------------
+
+describe('createKmaLocationHourlyOverviewService — optional day-anchor fetcher', () => {
+  type DayAnchorResult = readonly HourlyForecast[] | null;
+
+  function createDayAnchorStub(respond: () => Promise<DayAnchorResult>) {
+    const calls: Array<{ readonly input: unknown; readonly options: unknown }> = [];
+    const fetcher = vi.fn((input: unknown, options?: unknown): Promise<DayAnchorResult> => {
+      calls.push({ input, options });
+      return respond();
+    });
+    return { fetcher, calls };
+  }
+
+  /** Every hour of 2026-07-22 at a flat 20°, except the given overrides by clock hour. */
+  function dayOf(perHour: Readonly<Record<number, number>> = {}): HourlyForecast[] {
+    return Array.from({ length: 24 }, (_unused, hour) => ({
+      ...makeHourly(`2026-07-22T${hour < 10 ? `0${hour}` : hour}:00:00+09:00`),
+      temperatureCelsius: perHour[hour] ?? 20,
+    }));
+  }
+
+  it('starts the fetcher with the facade, using the parsed coordinates and the exact options reference', async () => {
+    let resolveFacade: (result: KmaLocationHourlyFallbackResult) => void = () => {};
+    const { facade, fetchHourlyForecastWithFallbackForLocation } = createFacadeStub(
+      () =>
+        new Promise<KmaLocationHourlyFallbackResult>((resolve) => {
+          resolveFacade = resolve;
+        }),
+    );
+    const anchor = createDayAnchorStub(() => Promise.resolve(null));
+    const service = createKmaLocationHourlyOverviewService(
+      facade,
+      createResolver().resolver,
+      undefined,
+      undefined,
+      anchor.fetcher,
+    );
+    const input = makeInput();
+    const options = { signal: new AbortController().signal };
+
+    const pending = service.fetchHourlyWeatherOverviewForLocation(input, options);
+
+    // Both are in flight before the facade has answered, the facade having been called first.
+    expect(fetchHourlyForecastWithFallbackForLocation).toHaveBeenCalledTimes(1);
+    expect(anchor.fetcher).toHaveBeenCalledTimes(1);
+    expect(fetchHourlyForecastWithFallbackForLocation.mock.invocationCallOrder[0]).toBeLessThan(
+      anchor.fetcher.mock.invocationCallOrder[0]!,
+    );
+    expect(anchor.calls[0]!.input).toEqual({
+      product: input.product,
+      latitude: input.location.latitude,
+      longitude: input.location.longitude,
+    });
+    expect(anchor.calls[0]!.options).toBe(options);
+
+    resolveFacade(makePrimaryExecution());
+    expectSuccess(await pending);
+  });
+
+  it('hands the fetched hours to the assembler as earlierHourly, so daily gains today', async () => {
+    const selectedHours = dayOf({ 15: 31 }).slice(15);
+    const earlier = dayOf({ 5: 12 });
+    const { facade } = resolvingFacade(makePrimaryExecution(selectedHours));
+    const { assemble, calls: assemblerCalls } = spyAssembler();
+    const service = createKmaLocationHourlyOverviewService(
+      facade,
+      createResolver().resolver,
+      undefined,
+      assemble,
+      createDayAnchorStub(() => Promise.resolve(earlier)).fetcher,
+    );
+
+    const result = expectSuccess(await service.fetchHourlyWeatherOverviewForLocation(makeInput()));
+
+    expect(assemble).toHaveBeenCalledTimes(1);
+    expect((assemblerCalls[0] as { earlierHourly?: unknown }).earlierHourly).toBe(earlier);
+    expect(result.overview.daily).toHaveLength(1);
+    expect(result.overview.daily[0]!.date).toBe('2026-07-22');
+    expect(result.overview.daily[0]!.minimumTemperatureCelsius).toBe(12);
+    expect(result.overview.daily[0]!.maximumTemperatureCelsius).toBe(31);
+    // The public hourly list is still only the selected issuance's hours.
+    expect(result.overview.hourly).toHaveLength(selectedHours.length);
+  });
+
+  it('assembles without an earlierHourly key when the fetcher resolves null', async () => {
+    const { facade } = resolvingFacade(makePrimaryExecution());
+    const { assemble, calls: assemblerCalls } = spyAssembler();
+    const service = createKmaLocationHourlyOverviewService(
+      facade,
+      createResolver().resolver,
+      undefined,
+      assemble,
+      createDayAnchorStub(() => Promise.resolve(null)).fetcher,
+    );
+
+    expectSuccess(await service.fetchHourlyWeatherOverviewForLocation(makeInput()));
+
+    expect(Object.keys(assemblerCalls[0]!).sort()).toEqual(['location', 'selection', 'source']);
+  });
+
+  it('drops the fetcher outcome on a LOCATION failure, even a rejection or a synchronous throw', async () => {
+    const failure = makeLocationFailure();
+    const fetchers = [
+      createDayAnchorStub(() => Promise.resolve(dayOf())).fetcher,
+      createDayAnchorStub(() => Promise.reject(new Error('anchor rejected'))).fetcher,
+      vi.fn((): Promise<DayAnchorResult> => {
+        throw new Error('anchor threw synchronously');
+      }),
+    ];
+
+    for (const fetcher of fetchers) {
+      const { facade } = resolvingFacade(failure);
+      const service = createKmaLocationHourlyOverviewService(
+        facade,
+        neverResolver(),
+        undefined,
+        undefined,
+        fetcher,
+      );
+
+      expect(await service.fetchHourlyWeatherOverviewForLocation(makeInput())).toBe(failure);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('ignores the fetched hours on a no-selection trace', async () => {
+    const { facade } = resolvingFacade({
+      fallbackAttempted: false,
+      primaryIssuance: makePrimaryIssuance(),
+      primary: makeEmptySuccessResult(),
+    });
+    const { assemble, calls: assemblerCalls } = spyAssembler();
+    const service = createKmaLocationHourlyOverviewService(
+      facade,
+      neverResolver(),
+      undefined,
+      assemble,
+      createDayAnchorStub(() => Promise.resolve(dayOf())).fetcher,
+    );
+
+    const result = expectSuccess(await service.fetchHourlyWeatherOverviewForLocation(makeInput()));
+
+    expect(result.selection.selected).toBe(false);
+    expect(result.overview.daily).toEqual([]);
+    expect(Object.keys(assemblerCalls[0]!).sort()).toEqual(['location', 'selection', 'source']);
+  });
+
+  it('rejects with the fetcher rejection on a selected trace (not degraded)', async () => {
+    const boom = new Error('anchor rejected');
+    const { facade } = resolvingFacade(makePrimaryExecution());
+    const service = createKmaLocationHourlyOverviewService(
+      facade,
+      createResolver().resolver,
+      undefined,
+      undefined,
+      createDayAnchorStub(() => Promise.reject(boom)).fetcher,
+    );
+
+    await expect(service.fetchHourlyWeatherOverviewForLocation(makeInput())).rejects.toBe(boom);
+  });
+
+  it('never starts the fetcher when the location is invalid or the facade throws synchronously', () => {
+    const anchor = createDayAnchorStub(() => Promise.resolve(null));
+
+    const invalid = createKmaLocationHourlyOverviewService(
+      resolvingFacade(makePrimaryExecution()).facade,
+      neverResolver(),
+      undefined,
+      undefined,
+      anchor.fetcher,
+    );
+    expect(
+      captureSynchronousError(() =>
+        invalid.fetchHourlyWeatherOverviewForLocation(
+          makeInput({ location: makeLocation({ latitude: 999 }) }),
+        ),
+      ),
+    ).toBeDefined();
+
+    const sentinel = new Error('facade threw');
+    const throwing = createKmaLocationHourlyOverviewService(
+      createFacadeStub(() => {
+        throw sentinel;
+      }).facade,
+      neverResolver(),
+      undefined,
+      undefined,
+      anchor.fetcher,
+    );
+    expect(
+      captureSynchronousError(() => throwing.fetchHourlyWeatherOverviewForLocation(makeInput())),
+    ).toBe(sentinel);
+
+    expect(anchor.fetcher).not.toHaveBeenCalled();
+  });
+});

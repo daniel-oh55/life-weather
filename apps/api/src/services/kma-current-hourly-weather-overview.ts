@@ -28,6 +28,17 @@
  * `sources` becomes the current overview's sources followed by the baseline's sources — deterministic
  * order, no sort/dedupe/merge of individual `SourceMetadata` entries.
  *
+ * ### Sky state for a dry current observation
+ *
+ * KMA's current observation (초단기실황) carries a precipitation type but no sky state, so a dry
+ * observation arrives here with `condition: 'UNKNOWN'` — on every clear or cloudy day. Having both
+ * sections in hand, this assembler fills that gap from the hourly forecast: when the current
+ * condition is `UNKNOWN`, no precipitation was measured in the last hour, and the forecast slot
+ * nearest to `observedAt` (at most 90 minutes away) has a sky-only condition (`CLEAR`,
+ * `PARTLY_CLOUDY`, `CLOUDY`), that condition is used. Every other current field is left exactly as
+ * observed. If the nearest slot forecasts precipitation, or there is no slot near enough, the
+ * condition stays `UNKNOWN` rather than guessing.
+ *
  * ### Location consistency
  *
  * When `current` is present, the two overviews must describe the same {@link WeatherLocation} **by
@@ -49,6 +60,8 @@
 
 import {
   weatherOverview,
+  type CurrentWeather,
+  type HourlyForecast,
   type WeatherLocation,
   type WeatherOverview,
 } from '@life-weather/contracts';
@@ -101,6 +114,63 @@ function isSameWeatherLocation(a: WeatherLocation, b: WeatherLocation): boolean 
   );
 }
 
+/** Forecast conditions that describe the sky only, i.e. no precipitation. */
+const SKY_ONLY_CONDITIONS: ReadonlySet<string> = new Set(['CLEAR', 'PARTLY_CLOUDY', 'CLOUDY']);
+
+/** How far from `observedAt` a forecast slot may be and still describe the observation's sky. */
+const SKY_FILL_MAX_DISTANCE_MILLISECONDS = 90 * 60 * 1000;
+
+/**
+ * Lend a dry current observation the sky state of the nearest hourly forecast slot — see the module
+ * doc's "Sky state for a dry current observation". Returns the same reference when nothing changes.
+ * On an exact tie between two slots the earlier one (first in forecast order) wins.
+ */
+function fillUnknownCurrentConditionFromForecast(
+  current: CurrentWeather,
+  hourly: readonly HourlyForecast[],
+): CurrentWeather {
+  if (current.condition !== 'UNKNOWN') {
+    return current;
+  }
+  // `UNKNOWN` also covers a missing precipitation type. Never call it clear or cloudy when rain
+  // or snow was actually measured.
+  if (
+    current.precipitationLastHourMillimeters !== null &&
+    current.precipitationLastHourMillimeters > 0
+  ) {
+    return current;
+  }
+
+  const observedAt = Date.parse(current.observedAt);
+  if (!Number.isFinite(observedAt)) {
+    return current;
+  }
+
+  let nearest: HourlyForecast | null = null;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const slot of hourly) {
+    const forecastAt = Date.parse(slot.forecastAt);
+    if (!Number.isFinite(forecastAt)) {
+      continue;
+    }
+    const distance = Math.abs(forecastAt - observedAt);
+    if (distance < nearestDistance) {
+      nearest = slot;
+      nearestDistance = distance;
+    }
+  }
+
+  if (
+    nearest === null ||
+    nearestDistance > SKY_FILL_MAX_DISTANCE_MILLISECONDS ||
+    !SKY_ONLY_CONDITIONS.has(nearest.condition)
+  ) {
+    return current;
+  }
+
+  return { ...current, condition: nearest.condition };
+}
+
 /**
  * Assemble a current+hourly partial {@link WeatherOverview} from an already-computed hourly overview
  * success and an optional already-computed current overview success.
@@ -147,7 +217,10 @@ export function assembleKmaCurrentHourlyWeatherOverview(
 
   const overview = {
     location: baseline.location,
-    current: currentOverview.current,
+    current:
+      currentOverview.current === null
+        ? null
+        : fillUnknownCurrentConditionFromForecast(currentOverview.current, baseline.hourly),
     hourly: baseline.hourly,
     daily: baseline.daily,
     airQuality: baseline.airQuality,

@@ -1,16 +1,16 @@
 /**
  * The **production composition root** for the PR #85 AirKorea *location* current air-quality
- * application pipeline. It is the entry point that assembles the three existing AirKorea
- * provider-from-env factories (PR #82/#83/#84) into a live
+ * application pipeline. It is the entry point that assembles the two AirKorea provider-from-env
+ * factories the pipeline needs (PR #82/#83) and the local TM projection into a live
  * {@link AirKoreaLocationCurrentAirQualityService}, together with a live AirKorea source metadata
  * resolver:
  *
  * ```text
- * createAirKoreaTmCoordinateProviderFromEnv (PR #84)         → live TM-coordinate provider
+ * projectLatitudeLongitudeToAirKoreaTm                       → local TM projection (no request)
  * createAirKoreaNearbyStationProviderFromEnv (PR #83)        → live nearby-station provider
  * createAirKoreaCurrentAirQualityProviderFromEnv (PR #82)    → live current-air-quality provider
  *
- * three providers → createAirKoreaLocationCurrentAirQualityService (PR #85)  → live application service
+ * projection + two providers → createAirKoreaLocationCurrentAirQualityService (PR #85)  → live application service
  * an injected/system clock → createAirKoreaLiveCurrentSourceMetadataResolver → live source metadata resolver
  * ```
  *
@@ -55,12 +55,12 @@
 import {
   createAirKoreaCurrentAirQualityProviderFromEnv,
   createAirKoreaNearbyStationProviderFromEnv,
-  createAirKoreaTmCoordinateProviderFromEnv,
   type AirKoreaProviderConfigError,
 } from '../providers/airkorea/index.js';
 import {
   createAirKoreaLiveCurrentSourceMetadataResolver,
   createAirKoreaLocationCurrentAirQualityService,
+  projectLatitudeLongitudeToAirKoreaTm,
   type AirKoreaCurrentSourceMetadataClock,
   type AirKoreaCurrentSourceMetadataResolver,
   type AirKoreaLocationCurrentAirQualityService,
@@ -70,7 +70,6 @@ import type { UpstreamCallRuntime } from './upstream-call-cache.js';
 import {
   protectAirKoreaCurrentAirQualityProvider,
   protectAirKoreaNearbyStationProvider,
-  protectAirKoreaTmCoordinateProvider,
 } from './upstream-call-policies.js';
 
 /**
@@ -112,14 +111,14 @@ export type CreateAirKoreaLocationCurrentAirQualityCompositionResult =
  *
  * Sequence:
  *
- * 1. Build the PR #84 TM-coordinate provider via {@link createAirKoreaTmCoordinateProviderFromEnv}. On
- *    a `CONFIG_ERROR`, return `{ ok: false, error }` immediately — the **same** error reference, with
- *    nothing else built.
- * 2. Build the PR #83 nearby-station provider via {@link createAirKoreaNearbyStationProviderFromEnv},
- *    same failure handling.
- * 3. Build the PR #82 current-air-quality provider via
+ * 1. Build the PR #83 nearby-station provider via {@link createAirKoreaNearbyStationProviderFromEnv}.
+ *    On a `CONFIG_ERROR`, return `{ ok: false, error }` immediately — the **same** error reference,
+ *    with nothing else built.
+ * 2. Build the PR #82 current-air-quality provider via
  *    {@link createAirKoreaCurrentAirQualityProviderFromEnv}, same failure handling.
- * 4. Wire the three exact live provider references through the PR #85
+ * 3. (No TM-coordinate provider: TM coordinates are projected locally from the location's position
+ *    by `projectLatitudeLongitudeToAirKoreaTm`.)
+ * 4. Wire the projection and the two exact live provider references through the PR #85
  *    {@link createAirKoreaLocationCurrentAirQualityService}.
  * 5. Select the resolver's clock — the injected `dependencies.clock` reference when supplied, else a
  *    fresh {@link createKmaSystemClock} adapter — and build the live source metadata resolver. Neither
@@ -134,15 +133,7 @@ export function createAirKoreaLocationCurrentAirQualityCompositionFromEnv(
   env?: NodeJS.ProcessEnv,
   dependencies?: AirKoreaLocationCurrentAirQualityCompositionDependencies,
 ): CreateAirKoreaLocationCurrentAirQualityCompositionResult {
-  // Step 1: PR #84 TM-coordinate provider.
-  const tmCoordinateProviderResult = createAirKoreaTmCoordinateProviderFromEnv(env, {
-    fetchImpl: dependencies?.fetchImpl,
-  });
-  if (!tmCoordinateProviderResult.ok) {
-    return { ok: false, error: tmCoordinateProviderResult.error };
-  }
-
-  // Step 2: PR #83 nearby-station provider.
+  // Step 1: PR #83 nearby-station provider.
   const nearbyStationProviderResult = createAirKoreaNearbyStationProviderFromEnv(env, {
     fetchImpl: dependencies?.fetchImpl,
   });
@@ -150,7 +141,7 @@ export function createAirKoreaLocationCurrentAirQualityCompositionFromEnv(
     return { ok: false, error: nearbyStationProviderResult.error };
   }
 
-  // Step 3: PR #82 current-air-quality provider.
+  // Step 2: PR #82 current-air-quality provider.
   const currentAirQualityProviderResult = createAirKoreaCurrentAirQualityProviderFromEnv(env, {
     fetchImpl: dependencies?.fetchImpl,
   });
@@ -163,12 +154,12 @@ export function createAirKoreaLocationCurrentAirQualityCompositionFromEnv(
   const service =
     upstreamRuntime === undefined
       ? createAirKoreaLocationCurrentAirQualityService(
-          tmCoordinateProviderResult.provider,
+          projectLatitudeLongitudeToAirKoreaTm,
           nearbyStationProviderResult.provider,
           currentAirQualityProviderResult.provider,
         )
       : createAirKoreaLocationCurrentAirQualityService(
-          protectAirKoreaTmCoordinateProvider(tmCoordinateProviderResult.provider, upstreamRuntime),
+          projectLatitudeLongitudeToAirKoreaTm,
           protectAirKoreaNearbyStationProvider(
             nearbyStationProviderResult.provider,
             upstreamRuntime,

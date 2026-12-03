@@ -261,7 +261,7 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirK
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
       stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+      error: { kind: 'UNSUPPORTED_LOCATION' },
     }));
     const resolver = neverSourceMetadataResolver();
     const service = createKmaAirKoreaWeatherOverviewService(kma.service, airKorea.service, resolver);
@@ -288,7 +288,7 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirK
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
       stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+      error: { kind: 'UNSUPPORTED_LOCATION' },
     }));
     const service = createKmaAirKoreaWeatherOverviewService(
       kma.service,
@@ -323,7 +323,7 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirK
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
       stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+      error: { kind: 'UNSUPPORTED_LOCATION' },
     }));
     const resolver = neverSourceMetadataResolver();
     const service = createKmaAirKoreaWeatherOverviewService(kma.service, airKorea.service, resolver);
@@ -343,7 +343,7 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirK
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
       stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+      error: { kind: 'UNSUPPORTED_LOCATION' },
     }));
     const resolver = neverSourceMetadataResolver();
     const service = createKmaAirKoreaWeatherOverviewService(kma.service, airKorea.service, resolver);
@@ -364,7 +364,7 @@ describe('createKmaAirKoreaWeatherOverviewService — KMA success routes to AirK
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
       stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+      error: { kind: 'UNSUPPORTED_LOCATION' },
     }));
     const service = createKmaAirKoreaWeatherOverviewService(
       kma.service,
@@ -389,15 +389,7 @@ describe('createKmaAirKoreaWeatherOverviewService — AirKorea resolved failure 
   const failureCases: Array<{ readonly name: string; readonly result: AirKoreaLocationCurrentAirQualityResult }> = [
     {
       name: 'LOCATION',
-      result: { ok: false, stage: 'LOCATION', error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' } },
-    },
-    {
-      name: 'TM_COORDINATE_PROVIDER',
-      result: {
-        ok: false,
-        stage: 'TM_COORDINATE_PROVIDER',
-        error: { kind: 'NO_DATA' } as never,
-      },
+      result: { ok: false, stage: 'LOCATION', error: { kind: 'UNSUPPORTED_LOCATION' } },
     },
     {
       name: 'NEARBY_STATION_PROVIDER',
@@ -636,18 +628,18 @@ describe('createKmaAirKoreaWeatherOverviewService — unexpected throws/rejectio
 });
 
 // ---------------------------------------------------------------------------
-// District/province (adminArea3-null) location — documented degradation.
+// A location AirKorea cannot serve — documented degradation, never a request failure.
 // ---------------------------------------------------------------------------
 
-describe('createKmaAirKoreaWeatherOverviewService — adminArea3-null location', () => {
-  it('KMA still succeeds and AirKorea degrades to UNSUPPORTED_ADMINISTRATIVE_LEVEL → airQuality missing, not a request failure', async () => {
+describe('createKmaAirKoreaWeatherOverviewService — AirKorea-unsupported location', () => {
+  it('KMA still succeeds and an AirKorea LOCATION failure only leaves airQuality missing', async () => {
     const districtLocation = makeLocation({ adminArea3: null });
     const kmaResult = makeKmaSuccess(districtLocation);
     const kma = createKmaServiceStub(() => kmaResult);
     const airKorea = createAirKoreaServiceStub(() => ({
       ok: false,
       stage: 'LOCATION',
-      error: { kind: 'UNSUPPORTED_ADMINISTRATIVE_LEVEL' },
+      error: { kind: 'UNSUPPORTED_LOCATION' },
     }));
     const service = createKmaAirKoreaWeatherOverviewService(
       kma.service,

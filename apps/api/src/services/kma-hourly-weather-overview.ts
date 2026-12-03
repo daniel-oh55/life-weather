@@ -32,6 +32,17 @@
  * leaves `sourceId`, `provider`, `issuedAt`, `observedAt`, `fetchedAt`, and `retrievalMode` untouched.
  * No `DERIVED` source is ever fabricated.
  *
+ * ### "Today" in `daily` — hours an earlier issuance still has
+ *
+ * The selected issuance only forecasts forward from its base time, so by itself it never covers the
+ * current day completely and "today" would be missing from `daily`. A caller that also holds the
+ * hours of an **earlier** issuance of the same product (see `kma-day-anchor-hourly.ts`) passes them as
+ * the optional `earlierHourly`. They are used for the daily derivation only: the two lists are merged
+ * by forecast instant, the selected issuance winning wherever both have an hour, and `daily` is derived
+ * from the merged list. The overview's `hourly` is still exactly the selected issuance's hours, and no
+ * source is added — the daily entry for today is a forecast for the same grid cell from the same
+ * product, filled in for the hours that have already passed.
+ *
  * Every remaining section is a fixed placeholder: `current: null`, `airQuality.current: null`,
  * `airQuality.daily: []`, `alerts: []`. The contracts `weatherOverview` schema enforces the
  * object-section biconditionals (`current` ↔ `CURRENT`, `airQuality.current` ↔ `AIR_QUALITY_CURRENT`)
@@ -102,6 +113,7 @@
 import {
   hourlyForecast,
   weatherOverview,
+  type HourlyForecast,
   type SourceMetadata,
   type WeatherLocation,
   type WeatherOverview,
@@ -162,6 +174,12 @@ export type KmaHourlyWeatherOverviewInput =
         }
       >;
       readonly source: KmaHourlySourceMetadataInput;
+      /**
+       * Hours from an earlier issuance of the same product, used only to complete the daily
+       * derivation (typically the hours of today that the selected issuance no longer covers).
+       * Omitted when the caller has none.
+       */
+      readonly earlierHourly?: readonly HourlyForecast[];
     }
   | {
       readonly location: WeatherLocation;
@@ -186,6 +204,39 @@ function isSelectedOverviewInput(
   { readonly selection: { readonly selected: true } }
 > {
   return input.selection.selected;
+}
+
+/**
+ * Merge an earlier issuance's hours underneath the selected issuance's hours for the daily
+ * derivation: one entry per forecast instant, the selected issuance winning, in ascending time order.
+ * Returns the selected list itself when there is nothing to merge, or when an instant cannot be
+ * read (the derivation then behaves exactly as it does without earlier hours).
+ */
+function mergeEarlierHourlyForDaily(
+  hourly: readonly HourlyForecast[],
+  earlierHourly: readonly HourlyForecast[] | undefined,
+): readonly HourlyForecast[] {
+  if (earlierHourly === undefined || earlierHourly.length === 0) {
+    return hourly;
+  }
+
+  const byInstant = new Map<number, HourlyForecast>();
+  for (const entry of earlierHourly) {
+    const instant = Date.parse(entry.forecastAt);
+    if (!Number.isFinite(instant)) {
+      return hourly;
+    }
+    byInstant.set(instant, entry);
+  }
+  for (const entry of hourly) {
+    const instant = Date.parse(entry.forecastAt);
+    if (!Number.isFinite(instant)) {
+      return hourly;
+    }
+    byInstant.set(instant, entry);
+  }
+
+  return [...byInstant.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
 }
 
 /**
@@ -222,7 +273,11 @@ export function assembleKmaHourlyWeatherOverview(
     // input. It yields one entry per complete KST calendar day the selection covers and `[]` when the
     // horizon contains none (see `kma-daily-from-hourly.ts`), so `daily` is populated only when the
     // already-selected issuance genuinely supports it.
-    const daily = deriveKmaDailyForecastFromHourly(hourly);
+    // When the caller also supplies an earlier issuance's hours they complete the days the selected
+    // issuance covers only partly (today), for this derivation only.
+    const daily = deriveKmaDailyForecastFromHourly(
+      mergeEarlierHourlyForDaily(hourly, input.earlierHourly),
+    );
     const hasDaily = daily.length > 0;
 
     // The selected forecast becomes the overview's `hourly` (a fresh array from the parse above), the
