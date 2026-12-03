@@ -60,6 +60,7 @@ import {
   type KmaHourlyFallbackService,
 } from '../services/index.js';
 import type { KmaScheduledHourlyCompositionDependencies } from './kma-scheduled-hourly.js';
+import { protectKmaForecastProvider } from './upstream-call-policies.js';
 import { createKmaSystemClock } from './system-clock.js';
 
 /**
@@ -163,7 +164,14 @@ export function createKmaHourlyFallbackCompositionFromEnv(
     clock,
     selectKmaForecastBaseTimeCandidatesAfterAvailabilityDelay,
   );
-  const hourlyService = createKmaHourlyForecastService(providerResult.provider);
+  // With an upstream runtime the provider is wrapped in the in-memory cache; without one (the
+  // default, and every pre-existing caller) the raw provider is used exactly as before.
+  const upstreamRuntime = dependencies?.upstreamRuntime;
+  const provider =
+    upstreamRuntime === undefined
+      ? providerResult.provider
+      : protectKmaForecastProvider(providerResult.provider, upstreamRuntime);
+  const hourlyService = createKmaHourlyForecastService(provider);
   const service = createKmaHourlyFallbackService(
     requestPlanFactory,
     hourlyService,

@@ -168,7 +168,13 @@ function dispatchFetch(handlers: {
     if (requestUrl.pathname.endsWith('/getUltraSrtNcst')) {
       const index = ultraSrtNcstCallCount;
       ultraSrtNcstCallCount += 1;
-      return Promise.resolve(handlers.ultraSrtNcst(index));
+      // Answer one macrotask later than the hourly endpoint: hourly and current now run in
+      // parallel, and this keeps the order of their source-metadata clock reads deterministic.
+      return new Promise<Response>((resolve) => {
+        setTimeout(() => {
+          resolve(handlers.ultraSrtNcst(index));
+        }, 0);
+      });
     }
     throw new Error(`test setup: unexpected fetch path ${requestUrl.pathname}`);
   }) as unknown as typeof fetch;
@@ -1090,15 +1096,15 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — success c
 });
 
 describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — real graph: PRIMARY hourly + current success', () => {
-  it('fetches hourly before current, reads the one shared clock exactly four times, and both sections are present with CURRENT preceding HOURLY in sources', async () => {
+  it('starts hourly then current together, reads the one shared clock exactly four times, and both sections are present with CURRENT preceding HOURLY in sources', async () => {
     const { fetchImpl, calls } = dispatchFetch({
       vilageFcst: () => jsonOk(successBody(completeShortSlotItems({ baseTime: '0500' }))),
       ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
     });
     const { clock, nowEpochMilliseconds } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const service = composeOrThrow(makeEnv(FAKE_KMA_SERVICE_KEY), { fetchImpl, clock });
@@ -1109,14 +1115,15 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — real grap
 
     const result = await service.fetchCurrentHourlyWeatherOverviewForLocation(makeInput());
 
-    // Hourly runs to completion before current starts: the first fetch is the hourly endpoint, the
-    // second is the current endpoint.
+    // Hourly and current run side by side, hourly being started first: the first fetch is the
+    // hourly endpoint, the second is the current endpoint.
     expect(calls).toHaveLength(2);
     expect(calls[0].url.pathname.endsWith('/getVilageFcst')).toBe(true);
     expect(calls[1].url.pathname.endsWith('/getUltraSrtNcst')).toBe(true);
 
-    // The one shared clock object is read exactly four times: hourly request-plan, hourly resolver,
-    // current request, current resolver — no fifth, composition-owned read.
+    // The one shared clock object is read exactly four times: hourly request-plan, current request,
+    // hourly resolver, current resolver (the fake current endpoint answers after the hourly one) —
+    // no fifth, composition-owned read.
     expect(nowEpochMilliseconds).toHaveBeenCalledTimes(4);
 
     expect(result.ok).toBe(true);
@@ -1153,8 +1160,8 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — real grap
     });
     const { clock, nowEpochMilliseconds } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const service = composeOrThrow(makeEnv(FAKE_KMA_SERVICE_KEY), { fetchImpl, clock });
@@ -1195,8 +1202,8 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — real grap
     const { fetchImpl, calls } = neverCalledFetch();
     const { clock, nowEpochMilliseconds } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const service = composeOrThrow(makeEnv(FAKE_KMA_SERVICE_KEY), { fetchImpl, clock });
@@ -1265,8 +1272,8 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — no secret
         fetchImpl: success.fetchImpl,
         clock: scriptedClock([
           CLOCK_AT_0510_KST_20260722,
-          HOURLY_FETCHED_AT_EPOCH_MS,
           CURRENT_REQUEST_EPOCH_MS,
+          HOURLY_FETCHED_AT_EPOCH_MS,
           CURRENT_FETCHED_AT_EPOCH_MS,
         ]).clock,
       },
@@ -1286,8 +1293,8 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — no secret
         fetchImpl: degraded.fetchImpl,
         clock: scriptedClock([
           CLOCK_AT_0510_KST_20260722,
-          HOURLY_FETCHED_AT_EPOCH_MS,
           CURRENT_REQUEST_EPOCH_MS,
+          HOURLY_FETCHED_AT_EPOCH_MS,
           CURRENT_FETCHED_AT_EPOCH_MS,
         ]).clock,
       },
@@ -1317,8 +1324,8 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — deeply fr
     });
     const { clock } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const service = composeOrThrow(makeEnv(FAKE_KMA_SERVICE_KEY), { fetchImpl, clock });
@@ -1343,8 +1350,8 @@ describe('createKmaLocationCurrentHourlyOverviewCompositionFromEnv — invalid W
     const { fetchImpl, calls } = neverCalledFetch();
     const { clock, nowEpochMilliseconds } = scriptedClock([
       CLOCK_AT_0510_KST_20260722,
-      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_REQUEST_EPOCH_MS,
+      HOURLY_FETCHED_AT_EPOCH_MS,
       CURRENT_FETCHED_AT_EPOCH_MS,
     ]);
     const service = composeOrThrow(makeEnv(FAKE_KMA_SERVICE_KEY), { fetchImpl, clock });

@@ -1,7 +1,7 @@
 /**
  * The KMA (기상청) **location current + hourly `WeatherOverview` application
  * service**: the orchestration layer that actually invokes the PR #24 location hourly overview
- * service and the PR #74 location current overview service, in that order, and combines their
+ * service and the PR #74 location current overview service, side by side, and combines their
  * results through the PR #76 pure aggregate assembler.
  *
  * Pipeline it connects:
@@ -9,9 +9,10 @@
  * ```text
  * { product, location }
  *   → hourlyOverviewService.fetchHourlyWeatherOverviewForLocation(input, options)  // PR #24
- *   → LOCATION failure → returned verbatim (current is never attempted)
- *   → hourly success   → currentOverviewService.fetchCurrentWeatherOverviewForLocation(       // PR #74
- *          { location: hourlyResult.overview.location }, options)
+ *   ∥ currentOverviewService.fetchCurrentWeatherOverviewForLocation(               // PR #74
+ *          { location: input.location }, options)      (started at the same time)
+ *   → hourly LOCATION failure → returned verbatim (the current outcome is dropped)
+ *   → hourly success   → await the current call that is already running
  *        → ok:true  → assembler({ hourly: hourlyResult, current: currentResult })  // PR #76
  *        → ok:false → assembler({ hourly: hourlyResult, current: null })           // degraded
  *   → { ok: true, selection: hourlyResult.selection, overview }
@@ -24,22 +25,23 @@
  * application request has a usable location baseline at all.
  *
  * A hourly-service top-level `LOCATION` failure is returned **verbatim** — the exact result
- * reference, with no field added or removed — and neither the current service nor the assembler
- * runs. Current is an additive section and must not run when the required location baseline
- * already failed.
+ * reference, with no field added or removed — and the assembler does not run. The current call
+ * that was started alongside it is simply not consumed: its result, failure, or rejection is
+ * dropped. Current is an additive section and never changes the outcome when the required
+ * location baseline has failed.
  *
- * Every hourly `{ ok: true }` result proceeds to current, **including** a no-selection success
- * (`selection.selected === false`, `overview.hourly: []`, `HOURLY` in `missingSections`). Hourly
- * "no usable data" does not prevent current from being attempted.
+ * Every hourly `{ ok: true }` result is combined with current, **including** a no-selection
+ * success (`selection.selected === false`, `overview.hourly: []`, `HOURLY` in `missingSections`).
+ * Hourly "no usable data" does not prevent current from being used.
  *
- * ### Current input — the hourly baseline location, not the caller's raw input
+ * ### Current input — the caller's location
  *
- * After a hourly success, this service calls the current service with a **fresh** input object
- * containing exactly `{ location: hourlyResult.overview.location }` — the parsed location the
- * hourly application service already produced, by exact reference. It does not use the caller's
- * raw `input.location`, grid values, or any other trace. The caller's exact `options` reference
- * (or `undefined` when omitted) is forwarded to the current service unchanged — no clone, no new
- * `AbortController`, no combined signal.
+ * The current service is called with a **fresh** input object containing exactly
+ * `{ location: input.location }`, the caller's location by exact reference, because the call starts
+ * before hourly has produced anything. Both services validate the location themselves, and both
+ * reject an unsupported location before issuing any upstream request. The caller's exact `options`
+ * reference (or `undefined` when omitted) is forwarded to the current service unchanged — no
+ * clone, no new `AbortController`, no combined signal.
  *
  * ### Current explicit failure degradation policy
  *
@@ -58,19 +60,21 @@
  * ### Unexpected throws/rejections are not degraded
  *
  * Only a **resolved** current result with `ok: false` is degraded to `current: null`. A hourly
- * synchronous throw, a hourly Promise rejection, a current synchronous throw, a current Promise
- * rejection, or an assembler throw are never caught or degraded — each propagates as the exact
- * same error/rejection reference. There is no broad `try`/`catch`.
+ * synchronous throw, a hourly Promise rejection, or an assembler throw is never caught or
+ * degraded — each propagates as the exact same error/rejection reference. After a hourly success,
+ * a current synchronous throw or a current Promise rejection likewise rejects the returned Promise
+ * with the exact same reference.
  *
- * ### Execution order — sequential, not concurrent
+ * ### Execution order — both calls start together, hourly decides
  *
- * The method is intentionally **not** `async`. It calls the hourly service synchronously and
- * `.then()`s its result; only inside that fulfillment handler, and only on a hourly success, does
- * it call the current service and `.then()` its result to build the aggregate. `Promise.all` /
- * `Promise.allSettled` / eager parallel current execution are deliberately not used: the hourly
- * `LOCATION` failure must stay authoritative, unsupported locations must not trigger unnecessary
- * current work, and error precedence and `AbortSignal`/rejection behavior stay simple. This PR
- * does not optimize latency.
+ * The method is intentionally **not** `async`. It calls the hourly service synchronously first, so
+ * a hourly synchronous throw propagates before current is started at all. It then starts the
+ * current service straight away through {@link startInParallel}, so the two upstream round trips
+ * overlap instead of adding up. The hourly outcome is still awaited first and stays authoritative:
+ *
+ * - a hourly rejection or `LOCATION` failure wins, and whatever current did is dropped (a current
+ *   synchronous throw or rejection in that case is neither surfaced nor left unhandled);
+ * - only on a hourly success is the already-running current call awaited and combined.
  *
  * ### Result contract — exactly `KmaLocationHourlyOverviewResult`-compatible
  *
@@ -98,7 +102,7 @@
  *
  * It does not build a production composition root, wire `apps/api/src/index.ts`, register the
  * `/weather` route, map HTTP status/envelopes, implement a current availability-delay selector,
- * or add cache/stale-data/retry/timeout/concurrency-optimization policy. Those remain later PRs.
+ * or add cache/stale-data/retry/timeout policy.
  * See `docs/kma-location-current-hourly-overview.md`.
  */
 
@@ -113,6 +117,7 @@ import type {
   KmaLocationHourlyOverviewResult,
   KmaLocationHourlyOverviewService,
 } from './kma-location-hourly-overview.js';
+import { startInParallel } from './start-in-parallel.js';
 
 /** A deliberate alias of the PR #24 {@link KmaLocationHourlyOverviewInput} — no new input shape. */
 export type KmaLocationCurrentHourlyOverviewInput = KmaLocationHourlyOverviewInput;
@@ -131,11 +136,11 @@ export type KmaLocationCurrentHourlyOverviewResult = KmaLocationHourlyOverviewRe
 /** The service's single public method. */
 export interface KmaLocationCurrentHourlyOverviewService {
   /**
-   * Run the PR #24 hourly overview service; return its `LOCATION` failure verbatim, or otherwise
-   * run the PR #74 current overview service against the hourly baseline's location and combine
-   * both through the PR #76 assembler (degrading any resolved current `ok: false` to
-   * `current: null`). Not `async`: a hourly synchronous throw propagates synchronously; a hourly
-   * rejection, a current synchronous throw/rejection, or an assembler throw reject the returned
+   * Start the PR #24 hourly overview service and the PR #74 current overview service together;
+   * return the hourly `LOCATION` failure verbatim, or otherwise combine both through the PR #76
+   * assembler (degrading any resolved current `ok: false` to `current: null`). Not `async`: a
+   * hourly synchronous throw propagates synchronously; a hourly rejection, or — after a hourly
+   * success — a current synchronous throw/rejection or an assembler throw rejects the returned
    * Promise with the same reference. `options` is forwarded to both services by reference (or
    * `undefined` when omitted).
    */
@@ -170,36 +175,40 @@ export function createKmaLocationCurrentHourlyOverviewService(
         options,
       );
 
+      // Step 2: current starts right away so its upstream round trip overlaps with hourly's. It
+      // gets the caller's location and exact options reference. Its outcome is consumed only if
+      // hourly succeeds; a synchronous throw or rejection stays parked until then.
+      const currentPromise = startInParallel(() =>
+        currentOverviewService.fetchCurrentWeatherOverviewForLocation(
+          { location: input.location },
+          options,
+        ),
+      );
+
       return hourlyPromise.then((hourlyResult) => {
-        // Step 2: a top-level LOCATION failure is returned exactly as the hourly service
-        // produced it. Current is never attempted for an unsupported location.
+        // Step 3: a top-level LOCATION failure is returned exactly as the hourly service
+        // produced it. Whatever current did is dropped.
         if (!hourlyResult.ok) {
           return hourlyResult;
         }
 
-        // Step 3: every hourly success — including a no-selection success — proceeds to current,
-        // using the hourly baseline's own parsed location (never the caller's raw input) and the
-        // caller's exact options reference.
-        return currentOverviewService
-          .fetchCurrentWeatherOverviewForLocation(
-            { location: hourlyResult.overview.location },
-            options,
-          )
-          .then((currentResult) => {
-            // Step 4: a resolved current failure (LOCATION/PROVIDER/NORMALIZATION) degrades to
-            // `current: null` uniformly, without inspecting or exposing its stage. A current
-            // success reaches the assembler by exact reference.
-            const overview = overviewAssembler({
-              hourly: hourlyResult,
-              current: currentResult.ok ? currentResult : null,
-            } satisfies KmaCurrentHourlyWeatherOverviewInput);
+        // Step 4: every hourly success — including a no-selection success — is combined with the
+        // current call that is already running.
+        return currentPromise.then((currentResult) => {
+          // Step 5: a resolved current failure (LOCATION/PROVIDER/NORMALIZATION) degrades to
+          // `current: null` uniformly, without inspecting or exposing its stage. A current
+          // success reaches the assembler by exact reference.
+          const overview = overviewAssembler({
+            hourly: hourlyResult,
+            current: currentResult.ok ? currentResult : null,
+          } satisfies KmaCurrentHourlyWeatherOverviewInput);
 
-            return {
-              ok: true,
-              selection: hourlyResult.selection,
-              overview,
-            };
-          });
+          return {
+            ok: true,
+            selection: hourlyResult.selection,
+            overview,
+          };
+        });
       });
     },
   };

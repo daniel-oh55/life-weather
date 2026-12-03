@@ -47,9 +47,10 @@ Provider·composition·route·presenter·contracts·weather-core·Hono·`process
 ```text
 { product, location }
   → hourlyOverviewService.fetchHourlyWeatherOverviewForLocation(input, options)   // PR #24
-  → ok:false (LOCATION) → 그대로 반환 (current는 시도되지 않음)
-  → ok:true (선택 여부 무관) → currentOverviewService.fetchCurrentWeatherOverviewForLocation(  // PR #74
-         { location: hourlyResult.overview.location }, options)
+  ∥ currentOverviewService.fetchCurrentWeatherOverviewForLocation(                // PR #74
+         { location: input.location }, options)        (hourly와 동시에 시작)
+  → hourly ok:false (LOCATION) → 그대로 반환 (current 결과는 버림)
+  → hourly ok:true (선택 여부 무관) → 이미 실행 중인 current 결과를 기다림
        → ok:true  → assembler({ hourly: hourlyResult, current: currentResult })   // PR #76
        → ok:false → assembler({ hourly: hourlyResult, current: null })            // 강등
   → { ok: true, selection: hourlyResult.selection, overview }
@@ -85,19 +86,19 @@ result 형태를 만들지 않습니다. 새 generic multi-section framework도 
 그대로 전달합니다(clone·재구성 없음). Hourly는 전체 application 요청이 사용 가능한 location baseline을
 갖는지를 결정합니다.
 
-hourly의 top-level `LOCATION` 실패는 **정확한 reference**로 그대로 반환되며, current service와
-assembler는 **호출되지 않습니다**. current는 additive section이므로 필수 baseline이 이미 실패한
-location에는 실행되지 않습니다.
+hourly의 top-level `LOCATION` 실패는 **정확한 reference**로 그대로 반환되며 assembler는 **호출되지
+않습니다**. 동시에 시작된 current 호출의 결과·실패·rejection은 쓰지 않고 버립니다. current는 additive
+section이므로 필수 baseline이 실패했을 때 결과를 바꾸지 않습니다.
 
 hourly `{ ok: true }` 결과는 — `selection.selected === false`인 **no-selection 성공을 포함해** — 항상
-current로 이어집니다. hourly에 사용 가능한 데이터가 없다는 사실이 current 시도를 막지 않습니다.
+current와 결합됩니다. hourly에 사용 가능한 데이터가 없다는 사실이 current 사용을 막지 않습니다.
 
-## current 입력 — hourly baseline location, 호출자 원본 아님
+## current 입력 — 호출자의 location
 
-hourly 성공 후 이 service는 **fresh** input object `{ location: hourlyResult.overview.location }`로
-current service를 호출합니다 — hourly application service가 이미 만든 parsed location을 **정확한
-reference**로 사용하며, 호출자의 원본 `input.location`, grid 값, 다른 trace는 쓰지 않습니다. 호출자의
-`options` reference(생략 시 정확히 `undefined`)는 clone·새 `AbortController`·combined signal 없이 그대로
+이 service는 **fresh** input object `{ location: input.location }`로 current service를 호출합니다 —
+hourly가 결과를 내기 전에 시작하므로 호출자의 location을 **정확한 reference**로 씁니다. 두 service 모두
+location을 스스로 검증하고, 지원하지 않는 location이면 외부 호출 전에 실패합니다. 호출자의 `options`
+reference(생략 시 정확히 `undefined`)는 clone·새 `AbortController`·combined signal 없이 그대로
 전달됩니다.
 
 ## current 명시적 실패 강등(degradation) 정책
@@ -122,17 +123,19 @@ current `{ ok: true }` 결과는 정확한 reference로 assembler에 전달됩�
 ## 예상치 못한 throw/rejection은 강등되지 않음
 
 **resolve된** current `ok: false`만 `current: null`로 강등됩니다. hourly 동기 throw, hourly Promise
-rejection, current 동기 throw, current Promise rejection, assembler throw는 절대 강등되지 않습니다 —
-각각 동일한 error/rejection reference로 그대로 전파됩니다. 넓은 `try`/`catch`는 없습니다.
+rejection, assembler throw는 절대 강등되지 않습니다 — 각각 동일한 error/rejection reference로 그대로
+전파됩니다. hourly가 성공한 뒤에는 current 동기 throw와 current Promise rejection도 동일한 reference로
+반환 Promise를 reject합니다.
 
-## 실행 순서 — 순차, 동시 아님
+## 실행 순서 — 동시에 시작, hourly가 결정
 
-메서드는 의도적으로 `async`가 아닙니다. hourly service를 동기적으로 호출하고 결과를 `.then()`합니다.
-current service 호출은 그 fulfillment handler **안에서만**, hourly 성공일 때만 일어나고, 그 결과도
-`.then()`으로 assembler에 연결합니다. `Promise.all`/`Promise.allSettled`/eager parallel current 실행은
-의도적으로 쓰지 않습니다 — hourly `LOCATION` 실패가 계속 authoritative해야 하고, 미지원 location에
-불필요한 current 작업이 발생하지 않아야 하며, 오류 우선순위와 `AbortSignal`/rejection semantic이 단순하게
-유지되어야 하기 때문입니다. 이 PR은 latency를 최적화하지 않습니다.
+메서드는 의도적으로 `async`가 아닙니다. hourly service를 먼저 동기적으로 호출하므로 hourly 동기 throw는
+current를 시작하기 전에 전파됩니다. 이어서 current service를 바로 시작해 두 외부 호출이 겹쳐서
+진행됩니다(`services/start-in-parallel.ts`). 결과 판정은 여전히 hourly가 먼저입니다.
+
+- hourly rejection이나 `LOCATION` 실패가 우선하며, 그때 current가 무엇을 했든 버립니다(current 동기
+  throw나 rejection도 노출되지 않고 unhandled rejection으로 남지 않습니다).
+- hourly가 성공했을 때만 이미 실행 중인 current 결과를 기다려 결합합니다.
 
 ## 결과 계약 — `KmaLocationHourlyOverviewResult`와 정확히 호환
 

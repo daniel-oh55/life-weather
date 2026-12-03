@@ -82,7 +82,7 @@ POST /weather
   → server-owned KMA product applied
   → executeOverview(input, c.req.raw.signal)          (raw AbortSignal forwarded by exact reference)
   → presentResponse(result, meta)                     (PR #29 presenter)
-  → WeatherResponseV1 body + HTTP status              (200 / 422 / 500)
+  → WeatherResponseV1 body + HTTP status              (200 / 422 / 500 / 503)
 ```
 
 ### Content-Type policy
@@ -201,19 +201,26 @@ fabricate a response from invalid meta, and adds no logging of its own. An extra
 
 | Status | When |
 | --- | --- |
-| `200` | presenter success (`WeatherSuccessResponseV1`), **including a no-selection overview** |
+| `200` | presenter success (`WeatherSuccessResponseV1`) with a current observation, an hourly forecast, or both |
 | `400` | malformed JSON, or `WeatherRequestV1` validation failure (`INVALID_REQUEST`) |
 | `413` | request body over 16 KiB (`PAYLOAD_TOO_LARGE`) |
 | `415` | missing/empty `Content-Type` or not `application/json` (`UNSUPPORTED_MEDIA_TYPE`) |
 | `422` | presenter `error.code === 'UNSUPPORTED_LOCATION'` |
 | `500` | service throw, presenter throw, or an unexpected presenter error code (`INTERNAL_ERROR`) |
+| `503` | presenter success whose overview has **neither** a current observation **nor** any hourly forecast (`PROVIDER_UNAVAILABLE`, `retryable: true`) |
 
-`401`, `403`, custom `404`/`405` envelopes, `408`, `409`, `429`, `499`, `502`, `503`, and `504` are **out
-of scope** for this PR.
+`401`, `403`, custom `404`/`405` envelopes, `408`, `409`, `429`, `499`, `502`, and `504` are **out of
+scope**.
 
-A **no-selection** result (the service returns a success whose `overview.hourly` is empty and `HOURLY` is
-in `missingSections`) is a normal `200` success — "no usable hourly data" is a valid public overview, never
-promoted to an error.
+A **partial** overview stays a normal `200` success: an empty `overview.hourly` with a current observation,
+or a `current: null` with hourly data, is a valid public overview and the missing part is listed in
+`missingSections`.
+
+An overview with **no weather section at all** (`current: null` and an empty `hourly`) is answered as
+`503` `PROVIDER_UNAVAILABLE` with `retryable: true`. That state means every weather upstream failed for the
+request (timeout, quota, invalid key, outage), and a `200` carrying it would make a client replace its
+screen with empty data. Air quality alone does not make the response a success. The body is a fixed
+`WeatherErrorResponseV1`; no upstream detail is included.
 
 An **unsupported location** (the service returns the `LOCATION` / `UNSUPPORTED_LOCATION` failure, which the
 presenter maps to a `WeatherErrorResponseV1` with code `UNSUPPORTED_LOCATION`) is a `422`; the presenter's

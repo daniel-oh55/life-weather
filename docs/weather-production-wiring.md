@@ -319,13 +319,14 @@ it now also reads and fail-fasts on `AIRKOREA_SERVICE_KEY` (see below) — while
   `observedAt: CurrentAirQuality.measuredAt`) built from explicit named fields — never a spread of
   provider-native data.
 - **New cross-provider application service.** `apps/api/src/services/kma-airkorea-weather-overview.ts`
-  (`createKmaAirKoreaWeatherOverviewService`) calls the existing KMA combined service first; a KMA
-  top-level `LOCATION` failure is returned verbatim and AirKorea is never attempted. Every KMA success
-  calls the PR #85 AirKorea service with `{ location: kmaResult.overview.location }` (the KMA baseline's
-  own parsed location, never the caller's raw input). Every resolved AirKorea failure — any stage —
+  (`createKmaAirKoreaWeatherOverviewService`) calls the existing KMA combined service first and starts
+  the PR #85 AirKorea service alongside it with `{ location: input.location }` (the caller's location;
+  see "외부 호출 보호" below). A KMA top-level `LOCATION` failure is returned verbatim and the AirKorea
+  outcome is dropped. Every resolved AirKorea failure — any stage —
   degrades uniformly to `airQuality.current: null` via the overlay; only a resolved AirKorea success
-  resolves live source metadata and overlays it. Execution stays strictly sequential (no `Promise.all`).
-  Unexpected AirKorea/KMA throws or rejections are never caught or degraded. The service's public method
+  resolves live source metadata and overlays it.
+  Unexpected KMA throws or rejections are never caught or degraded, and after a KMA success neither are
+  AirKorea ones. The service's public method
   name and result shape are the same `fetchCurrentHourlyWeatherOverviewForLocation` /
   `{ ok: true, selection, overview }` the PR #77 KMA combined service already exposed, so the route's
   existing execute port and the existing presenter needed **no new contract**.
@@ -370,6 +371,59 @@ using an already-registered server-only `KMA_SERVICE_KEY` (never printed anywher
   current-observation wiring; it has not been re-verified against a live 기상청 current-observation call.)
 - **Secret/internal non-exposure** — no response or error surfaces the service key, `process.env`, the
   provider URL/query, the raw KMA payload, or the internal `selection`/execution trace.
+
+## 외부 호출 보호: 메모리 캐시, 중복 요청 합치기, 실패 로그, 서울 지역
+
+운영 `POST /weather` 경로의 외부 호출 5개는 메모리 캐시를 거칩니다. 구현은
+`apps/api/src/composition/upstream-call-cache.ts`, 호출별 정책은
+`apps/api/src/composition/upstream-call-policies.ts`에 있습니다.
+
+| 외부 호출 | 캐시 키 | 유지 시간 |
+|---|---|---|
+| 기상청 단기예보 | 예보 종류, 발표 일시, 격자(nx, ny) | 3시간 |
+| 기상청 초단기실황 | 발표 일시, 격자(nx, ny) | 1시간 |
+| 에어코리아 TM 좌표 | 읍면동 이름 | 24시간 |
+| 에어코리아 근접 측정소 | TM 좌표 | 24시간 |
+| 에어코리아 실시간 측정값 | 측정소 이름 | 10분 |
+
+동작:
+
+- 유지 시간 안에 같은 요청이 오면 외부 호출 없이 메모리의 결과를 돌려줍니다.
+- 같은 요청이 동시에 여러 개 오면 외부 호출 하나를 함께 기다립니다.
+- 성공한 결과만 저장합니다. 실패는 저장하지 않으므로 다음 요청에서 다시 시도합니다.
+- 외부 호출이 실패하면 `console.warn`으로 JSON 한 줄을 남깁니다. 내용은 호출 이름, 오류 종류,
+  짧은 결과 코드나 HTTP 상태뿐이며 요청 주소, 서비스 키, 응답 본문은 남기지 않습니다. Vercel 로그에서
+  `upstream_failure`로 검색할 수 있습니다.
+- 요청을 보낸 쪽이 중간에 끊어도, 같은 결과를 기다리는 다른 요청이 있으면 외부 호출을 취소하지
+  않습니다. 기다리는 요청이 모두 끊겼을 때만 취소합니다.
+
+한계:
+
+- 캐시는 함수 인스턴스의 메모리에 있습니다. 인스턴스끼리 공유되지 않고 인스턴스가 재시작되면
+  사라집니다. 외부 호출 수를 줄여 주지만 상한을 보장하지는 않습니다.
+- 인증과 호출 제한은 아직 없습니다. 주소를 아는 제3자의 반복 호출은 Vercel 방화벽의 호출 제한
+  규칙으로 막아야 합니다(대시보드 설정).
+- 캐시된 결과로 만든 응답의 `sources[].fetchedAt`은 실제 외부 호출 시각이 아니라 응답을 조립한
+  시각입니다.
+
+`apps/api/vercel.json`의 `regions`는 `["icn1"]`(서울)로 고정합니다. 기상청과 에어코리아가 국내에
+있어서, 기본 지역(미국)에서 실행하면 호출마다 태평양을 왕복하게 됩니다.
+
+### 동시 호출과 전면 실패 응답
+
+외부 호출은 세 갈래가 동시에 시작됩니다.
+
+- 기상청 단기예보(필요하면 직전 발표 회차로 한 번 더)
+- 기상청 초단기실황
+- 에어코리아 좌표 → 근접 측정소 → 측정값(이 갈래 안에서는 순서대로)
+
+응답 시간은 세 갈래의 합이 아니라 가장 느린 갈래에 맞춰집니다. 결과를 합치는 규칙은 그대로입니다.
+단기예보 쪽의 지역 판정(지원하지 않는 지역)이 우선이고, 초단기실황이나 에어코리아가 실패하면 해당
+부분만 비워서 응답합니다.
+
+현재 관측과 시간별 예보가 **둘 다** 없으면 `200`이 아니라 `503 PROVIDER_UNAVAILABLE`
+(`retryable: true`)로 응답합니다. 자세한 기준은 [`weather-route.md`](weather-route.md)의
+상태 코드 표를 참고하세요.
 
 ## Not in this PR (later work)
 

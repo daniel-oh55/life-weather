@@ -61,6 +61,8 @@ import {
   type KmaScheduledCurrentObservationFacade,
 } from '../services/index.js';
 import { createKmaSystemClock } from './system-clock.js';
+import type { UpstreamCallRuntime } from './upstream-call-cache.js';
+import { protectKmaCurrentObservationProvider } from './upstream-call-policies.js';
 
 /**
  * The dependencies a caller may override for the composed pipeline. Both are optional and, when
@@ -78,6 +80,8 @@ import { createKmaSystemClock } from './system-clock.js';
 export interface KmaScheduledCurrentObservationCompositionDependencies {
   readonly fetchImpl?: typeof fetch;
   readonly clock?: KmaCurrentObservationRequestClock;
+  /** When supplied, the provider is wrapped in the in-memory upstream cache. Omitted by default. */
+  readonly upstreamRuntime?: UpstreamCallRuntime;
 }
 
 /**
@@ -160,8 +164,11 @@ export function createKmaScheduledCurrentObservationCompositionFromEnv(
     clock,
     selectLatestKmaCurrentObservationBaseTimeAfterAvailabilityDelay,
   );
+  const upstreamRuntime = dependencies?.upstreamRuntime;
   const currentObservationService = createKmaCurrentObservationService(
-    providerResult.provider,
+    upstreamRuntime === undefined
+      ? providerResult.provider
+      : protectKmaCurrentObservationProvider(providerResult.provider, upstreamRuntime),
   );
   const facade = createKmaScheduledCurrentObservationFacade(
     requestFactory,

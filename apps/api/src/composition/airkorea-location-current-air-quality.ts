@@ -66,6 +66,12 @@ import {
   type AirKoreaLocationCurrentAirQualityService,
 } from '../services/index.js';
 import { createKmaSystemClock } from './system-clock.js';
+import type { UpstreamCallRuntime } from './upstream-call-cache.js';
+import {
+  protectAirKoreaCurrentAirQualityProvider,
+  protectAirKoreaNearbyStationProvider,
+  protectAirKoreaTmCoordinateProvider,
+} from './upstream-call-policies.js';
 
 /**
  * The dependencies a caller may override for the composed AirKorea pipeline.
@@ -78,6 +84,8 @@ import { createKmaSystemClock } from './system-clock.js';
 export type AirKoreaLocationCurrentAirQualityCompositionDependencies = {
   readonly fetchImpl?: typeof fetch;
   readonly clock?: AirKoreaCurrentSourceMetadataClock;
+  /** When supplied, all three providers are wrapped in the in-memory upstream cache. */
+  readonly upstreamRuntime?: UpstreamCallRuntime;
 };
 
 /**
@@ -151,11 +159,25 @@ export function createAirKoreaLocationCurrentAirQualityCompositionFromEnv(
   }
 
   // Step 4: wire the three exact live provider references through the PR #85 service factory.
-  const service = createAirKoreaLocationCurrentAirQualityService(
-    tmCoordinateProviderResult.provider,
-    nearbyStationProviderResult.provider,
-    currentAirQualityProviderResult.provider,
-  );
+  const upstreamRuntime = dependencies?.upstreamRuntime;
+  const service =
+    upstreamRuntime === undefined
+      ? createAirKoreaLocationCurrentAirQualityService(
+          tmCoordinateProviderResult.provider,
+          nearbyStationProviderResult.provider,
+          currentAirQualityProviderResult.provider,
+        )
+      : createAirKoreaLocationCurrentAirQualityService(
+          protectAirKoreaTmCoordinateProvider(tmCoordinateProviderResult.provider, upstreamRuntime),
+          protectAirKoreaNearbyStationProvider(
+            nearbyStationProviderResult.provider,
+            upstreamRuntime,
+          ),
+          protectAirKoreaCurrentAirQualityProvider(
+            currentAirQualityProviderResult.provider,
+            upstreamRuntime,
+          ),
+        );
 
   // Step 5: select the resolver clock (never read here) and build the live resolver.
   const sourceMetadataClock = dependencies?.clock ?? createKmaSystemClock();

@@ -76,6 +76,10 @@ import {
   createKmaAirKoreaWeatherOverviewCompositionFromEnv,
   type KmaAirKoreaWeatherOverviewCompositionDependencies,
 } from './kma-airkorea-weather-overview.js';
+import {
+  createProductionUpstreamCallRuntime,
+  type UpstreamCallRuntime,
+} from './upstream-call-cache.js';
 
 /**
  * The **server-owned** production KMA forecast product for `/weather`: `SHORT_FORECAST` (단기예보). It is
@@ -133,6 +137,11 @@ export type ProductionWeatherRouteOptions = {
   readonly clock?: KmaForecastRequestClock;
   readonly now?: () => Date;
   readonly createRequestId?: () => string;
+  /**
+   * Clock and failure-log sink for the in-memory upstream cache. Production omits it and gets the
+   * system clock and one JSON line per upstream failure on stderr.
+   */
+  readonly upstreamRuntime?: UpstreamCallRuntime;
 };
 
 /**
@@ -155,6 +164,8 @@ export function createProductionWeatherRouteDependencies(
   const compositionDependencies: KmaAirKoreaWeatherOverviewCompositionDependencies = {
     fetchImpl: options.fetchImpl,
     clock: options.clock,
+    // The production route always protects its five upstream calls with the in-memory cache.
+    upstreamRuntime: options.upstreamRuntime ?? createProductionUpstreamCallRuntime(),
   };
   const composition = createKmaAirKoreaWeatherOverviewCompositionFromEnv(
     { KMA_SERVICE_KEY: options.serviceKey, AIRKOREA_SERVICE_KEY: options.airKoreaServiceKey },

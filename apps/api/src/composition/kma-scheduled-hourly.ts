@@ -49,6 +49,7 @@ import {
   type KmaScheduledHourlyForecastFacade,
 } from '../services/index.js';
 import { createKmaSystemClock } from './system-clock.js';
+import type { UpstreamCallRuntime } from './upstream-call-cache.js';
 
 /**
  * The dependencies a caller may override for the composed pipeline. Both are optional and, when
@@ -65,6 +66,12 @@ import { createKmaSystemClock } from './system-clock.js';
 export interface KmaScheduledHourlyCompositionDependencies {
   readonly fetchImpl?: typeof fetch;
   readonly clock?: KmaForecastRequestClock;
+  /**
+   * When supplied, compositions on the production `POST /weather` path wrap their provider in the
+   * in-memory upstream cache (see `./upstream-call-cache.ts`). Omitted by default; this scheduled
+   * hourly composition itself does not read it.
+   */
+  readonly upstreamRuntime?: UpstreamCallRuntime;
 }
 
 /**
