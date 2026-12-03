@@ -473,7 +473,7 @@ function interpretPage(
     return fail({ kind: 'RESPONSE_MISMATCH', field: mismatch });
   }
 
-  // The provider always requests numOfRows=1000 to get one complete issuance. If the grand total
+  // The provider always requests numOfRows=2000 to get one complete issuance. If the grand total
   // still exceeds what arrived, the page is incomplete (this provider does not auto-paginate).
   // `items.length > totalCount` is already rejected by the PR #4 schema, so this is the only gap.
   if (page.totalCount > page.items.length) {
@@ -702,7 +702,7 @@ function findCurrentResponseMismatch(
   page: KmaCurrentObservationPage,
 ): KmaCurrentResponseMismatchField | null {
   // The current-observation request shares the exact same fixed pagination as the forecast
-  // request (pageNo=1, numOfRows=1000 — see request.ts / current-request.ts), so this reuses the
+  // request (pageNo=1, numOfRows=2000 — see request.ts / current-request.ts), so this reuses the
   // same imported constants rather than redefining identical values.
   if (page.pageNo !== KMA_FIXED_PAGE_NO) {
     return 'pageNo';

@@ -77,7 +77,7 @@ function body(options: BodyOptions = {}): string {
       body: {
         dataType: 'JSON',
         pageNo: options.pageNo ?? 1,
-        numOfRows: options.numOfRows ?? 1000,
+        numOfRows: options.numOfRows ?? 2000,
         totalCount: options.totalCount ?? items.length,
         items: { item: items },
       },
@@ -961,7 +961,7 @@ describe('fetchForecast — PR #4 parser connection', () => {
         body: {
           dataType: 'JSON',
           pageNo: 1,
-          numOfRows: 1000,
+          numOfRows: 2000,
           totalCount: 1,
           items: { item: [{ baseDate: '20260716' }] }, // missing required fields
         },
@@ -1051,6 +1051,55 @@ describe('fetchForecast — request/response correlation', () => {
       ok: false,
       error: { kind: 'INCOMPLETE_PAGE', totalCount: 5, receivedCount: 2 },
     });
+  });
+
+  it('asks for enough rows to hold the largest 단기예보 issuance and accepts it as one complete page', async () => {
+    // Live check 2026-12-03: the 17:00 issuance held 1052 rows — 87 hourly slots × 12 categories
+    // plus eight TMN/TMX rows. While the provider asked for 1000 rows that page arrived cut short
+    // and was rejected as INCOMPLETE_PAGE, leaving no forecast every evening.
+    const LARGEST_ISSUANCE_ROWS = 1052;
+    const categories = [
+      'TMP',
+      'UUU',
+      'VVV',
+      'VEC',
+      'WSD',
+      'SKY',
+      'PTY',
+      'POP',
+      'WAV',
+      'PCP',
+      'REH',
+      'SNO',
+    ];
+    const pad = (value: number): string => String(value).padStart(2, '0');
+    const firstSlot = Date.UTC(2026, 6, 16, 6);
+    const items: RawItem[] = [];
+    for (let hour = 0; hour < 87; hour += 1) {
+      const at = new Date(firstSlot + hour * 3_600_000);
+      const fcstDate = `${at.getUTCFullYear()}${pad(at.getUTCMonth() + 1)}${pad(at.getUTCDate())}`;
+      const fcstTime = `${pad(at.getUTCHours())}00`;
+      for (const category of categories) {
+        items.push(item({ category, fcstDate, fcstTime, fcstValue: '1' }));
+      }
+    }
+    for (const fcstDate of ['20260716', '20260717', '20260718', '20260719']) {
+      items.push(item({ category: 'TMN', fcstDate, fcstTime: '0600', fcstValue: '20' }));
+      items.push(item({ category: 'TMX', fcstDate, fcstTime: '1500', fcstValue: '30' }));
+    }
+    expect(items).toHaveLength(LARGEST_ISSUANCE_ROWS);
+
+    const fetchSpy = vi.fn(fetchReturning(jsonOk(body({ items }))));
+    const result = await providerWith(fetchSpy).fetchForecast(REQUEST);
+
+    expect(
+      Number(requestedUrl(fetchSpy).searchParams.get('numOfRows')),
+    ).toBeGreaterThanOrEqual(LARGEST_ISSUANCE_ROWS);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.forecast.totalCount).toBe(LARGEST_ISSUANCE_ROWS);
+      expect(result.forecast.slots).toHaveLength(87);
+    }
   });
 
   it('accepts an empty page with totalCount 0', async () => {
@@ -1286,7 +1335,7 @@ function currentBody(options: CurrentBodyOptions = {}): string {
       body: {
         dataType: 'JSON',
         pageNo: options.pageNo ?? 1,
-        numOfRows: options.numOfRows ?? 1000,
+        numOfRows: options.numOfRows ?? 2000,
         totalCount: options.totalCount ?? items.length,
         items: { item: items },
       },
@@ -1663,7 +1712,7 @@ describe('fetchCurrentObservation — response parser connection', () => {
         body: {
           dataType: 'JSON',
           pageNo: 1,
-          numOfRows: 1000,
+          numOfRows: 2000,
           totalCount: 1,
           items: { item: [{ baseDate: '20260716' }] }, // missing required fields
         },

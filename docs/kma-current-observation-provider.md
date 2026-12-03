@@ -61,7 +61,7 @@ category grouping과 field-presence 모델, 기존 KMA HTTP transport 정책을 
   `isKmaCurrentObservationGridNx`/`Ny`(공식 `[1,149]×[1,253]` 격자)를 씁니다 — 세 predicate
   모두 `validation.ts`에 있는 하나의 provider-local single source of truth이며, request/raw
   schema/normalization 세 경계가 이 값을 공유합니다.
-* HTTPS endpoint, 고정 pagination(`pageNo=1`/`numOfRows=1000`/`dataType=JSON`) 값,
+* HTTPS endpoint, 고정 pagination(`pageNo=1`/`numOfRows=2000`/`dataType=JSON`) 값,
   timeout/abort/response-size/gateway-XML transport 정책 — 아래 "provider와 transport 재사용"
   참고.
 
@@ -95,7 +95,7 @@ interface KmaCurrentObservationRequest {
 * URL operation은 caller 입력이 아니라 고정 `KMA_CURRENT_OBSERVATION_OPERATION =
   'getUltraSrtNcst'`입니다 — forecast의 `KMA_OPERATION_BY_PRODUCT`처럼 고정 mapping에서만
   선택되며 절대 caller 입력으로 URL path를 만들지 않습니다.
-* base URL과 고정 pagination(`pageNo=1`/`numOfRows=1000`/`dataType=JSON`)은 `request.ts`가
+* base URL과 고정 pagination(`pageNo=1`/`numOfRows=2000`/`dataType=JSON`)은 `request.ts`가
   export하는 `KMA_BASE_URL`/`KMA_FIXED_PAGE_NO`/`KMA_FIXED_NUM_OF_ROWS`/`KMA_FIXED_DATA_TYPE`
   상수를 그대로 재사용합니다 — 두 request가 실제로 같은 공식 값을 쓰기 때문입니다.
 * `ServiceKey`는 `URLSearchParams`로 정확히 한 번 encode됩니다(forecast와 동일한 encoding
@@ -127,7 +127,7 @@ interface KmaCurrentObservationRequest {
         ]
       },
       "pageNo": 1,
-      "numOfRows": 1000,
+      "numOfRows": 2000,
       "totalCount": 8
     }
   }

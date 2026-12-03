@@ -171,7 +171,7 @@ function successBody(
       body: {
         dataType: 'JSON',
         pageNo: 1,
-        numOfRows: 1000,
+        numOfRows: 2000,
         totalCount: options.totalCount ?? items.length,
         items: { item: items },
       },

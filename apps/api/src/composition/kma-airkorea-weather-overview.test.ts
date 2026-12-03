@@ -133,7 +133,7 @@ function kmaSuccessBody(items: readonly Record<string, unknown>[], options: { to
       body: {
         dataType: 'JSON',
         pageNo: 1,
-        numOfRows: 1000,
+        numOfRows: 2000,
         totalCount: options.totalCount ?? items.length,
         items: { item: items },
       },

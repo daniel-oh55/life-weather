@@ -135,7 +135,7 @@ export function validateKmaCurrentObservationRequest(
  * - `URL` + `URLSearchParams` build the query — never string concatenation.
  * - Parameters are appended in a fixed, deterministic order: `ServiceKey`, `pageNo`, `numOfRows`,
  *   `dataType`, `base_date`, `base_time`, `nx`, `ny` — the same names, casing, and fixed pagination
- *   (`pageNo=1`, `numOfRows=1000`, `dataType=JSON`) as the forecast request.
+ *   (`pageNo=1`, `numOfRows=2000`, `dataType=JSON`) as the forecast request.
  * - `URLSearchParams` percent-encodes the decoded service key exactly once.
  */
 export function buildKmaCurrentObservationRequestUrl(

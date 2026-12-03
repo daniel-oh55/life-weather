@@ -36,7 +36,7 @@ export const DEFAULT_TIMEOUT_MS = 10_000;
 
 /**
  * Default maximum response body size (4 MiB). **Project defensive default, not an official KMA
- * value.** A full `numOfRows=1000` forecast page is far smaller; the cap bounds memory against a
+ * value.** A full forecast page (about 140 KB for the largest issuance) is far smaller; the cap bounds memory against a
  * pathological or hostile body.
  */
 export const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
