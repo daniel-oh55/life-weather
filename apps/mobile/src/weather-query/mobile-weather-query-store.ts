@@ -65,9 +65,24 @@ export type MobileWeatherQuerySnapshot =
       readonly presentation: MobileWeatherQueryErrorPresentation;
     };
 
+/** The two timer functions the request time limit needs; injectable so tests need no real clock. */
+export interface MobileWeatherQueryTimers {
+  readonly setTimeout: (callback: () => void, milliseconds: number) => unknown;
+  readonly clearTimeout: (handle: unknown) => void;
+}
+
 /** Collaborators injected into {@link createMobileWeatherQueryStore}. */
 export interface MobileWeatherQueryStoreDependencies {
   readonly client: WeatherApiClient;
+  /**
+   * Give up on a request that has not settled after this long: abort it and publish `ERROR` /
+   * `NETWORK`, which the screens show with a retry control. Without it a request on a stalled
+   * connection would stay `LOADING` forever — neither `fetch` nor the Android network stack applies
+   * a time limit of its own. Omitted means no limit (and no timer is ever started).
+   */
+  readonly requestTimeoutMilliseconds?: number;
+  /** Defaults to the global `setTimeout`/`clearTimeout`. Used only with a time limit. */
+  readonly timers?: MobileWeatherQueryTimers;
 }
 
 /** The store's public surface. */
@@ -161,12 +176,30 @@ function snapshotsEqual(
 /**
  * Build a {@link MobileWeatherQueryStore} over an injected {@link WeatherApiClient}.
  *
- * Construction has no side effects — no fetch, no timer.
+ * Construction has no side effects — no fetch, no timer. A timer exists only while a request is in
+ * flight and a time limit was configured.
  */
 export function createMobileWeatherQueryStore(
   deps: MobileWeatherQueryStoreDependencies,
 ): MobileWeatherQueryStore {
-  const { client } = deps;
+  const { client, requestTimeoutMilliseconds } = deps;
+  const timers: MobileWeatherQueryTimers = deps.timers ?? {
+    setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
+    clearTimeout: (handle) => {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    },
+  };
+
+  // The pending time-limit timer of the request in flight, if any. Cleared whenever that request
+  // settles, is superseded, or is reset, so at most one timer exists at a time.
+  let activeTimeout: { readonly handle: unknown } | null = null;
+
+  function clearActiveTimeout(): void {
+    if (activeTimeout !== null) {
+      timers.clearTimeout(activeTimeout.handle);
+      activeTimeout = null;
+    }
+  }
 
   let cachedSnapshot: MobileWeatherQuerySnapshot = IDLE_SNAPSHOT;
   // Bumped before every new request/retry/reset. A completion whose captured generation no longer
@@ -253,6 +286,8 @@ export function createMobileWeatherQueryStore(
     const controller = new AbortController();
     activeController = controller;
     lastRequest = weatherRequest;
+    // The superseded request's time limit no longer applies.
+    clearActiveTimeout();
 
     publish({ status: 'LOADING', locationId });
     previousController?.abort();
@@ -261,11 +296,33 @@ export function createMobileWeatherQueryStore(
       return; // superseded or reset by a reentrant listener during the LOADING publish above
     }
 
+    if (requestTimeoutMilliseconds !== undefined) {
+      const timeout = {
+        handle: timers.setTimeout(() => {
+          if (activeTimeout !== timeout) {
+            return; // already cleared: the request settled, was superseded, or was reset
+          }
+          activeTimeout = null;
+          if (myGeneration !== generation) {
+            return;
+          }
+          // Give up: bump the generation so the aborted request's own settlement is dropped as
+          // stale, then surface a retryable network error. `lastRequest` is kept for `retry()`.
+          generation += 1;
+          activeController = null;
+          controller.abort();
+          publish({ status: 'ERROR', locationId, presentation: 'NETWORK' });
+        }, requestTimeoutMilliseconds),
+      };
+      activeTimeout = timeout;
+    }
+
     void client.fetchWeather(weatherRequest, { signal: controller.signal }).then(
       (result) => {
         if (myGeneration !== generation) {
           return; // stale: superseded or reset since this request began
         }
+        clearActiveTimeout();
         activeController = null;
         switch (result.kind) {
           case 'success':
@@ -288,6 +345,7 @@ export function createMobileWeatherQueryStore(
         if (myGeneration !== generation) {
           return;
         }
+        clearActiveTimeout();
         activeController = null;
         publish({ status: 'ERROR', locationId, presentation: 'NETWORK' });
       },
@@ -337,6 +395,7 @@ export function createMobileWeatherQueryStore(
 
     reset(): void {
       generation += 1;
+      clearActiveTimeout();
       const controller = activeController;
       activeController = null;
       lastRequest = null;

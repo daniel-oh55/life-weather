@@ -247,8 +247,36 @@ describe('static rendering', () => {
     expect(texts(element)).toContain('지역 추가');
     expect(pressableByLabel(element, '뒤로 가기')).toBeDefined();
     expect(textInput(element).props.accessibilityLabel).toBe('지역 검색어 입력');
-    // Only the title text and no result rows/add buttons for an empty query.
-    expect(texts(element)).toEqual(['지역 추가', '뒤로']);
+    // The title, the back control and the search hint — no result rows or add buttons for an empty
+    // query, and no "no results" message either.
+    expect(texts(element)).toEqual([
+      '지역 추가',
+      '뒤로',
+      '시·군·구나 동 이름을 두 글자 이상 입력하세요.',
+      '예: 종로구, 해운대, 서귀포',
+    ]);
+  });
+
+  it('gives the title header semantics', async () => {
+    const render = await hydratedRender();
+    const headers: string[] = [];
+    walk(render(), (element) => {
+      if (element.props.accessibilityRole === 'header' && typeof element.props.children === 'string') {
+        headers.push(element.props.children);
+      }
+    });
+
+    expect(headers).toEqual(['지역 추가']);
+  });
+
+  it('sets an explicit text colour on the input, so typed text never depends on the system theme', async () => {
+    const render = await hydratedRender();
+    const input = textInput(render());
+    const style = input.props.style as { color?: string; backgroundColor?: string };
+
+    expect(typeof style.color).toBe('string');
+    expect(typeof style.backgroundColor).toBe('string');
+    expect(typeof input.props.placeholderTextColor).toBe('string');
   });
 
   it('performs no search/storage I/O merely by rendering', async () => {
@@ -295,6 +323,39 @@ describe('search', () => {
     changeText(input, '강');
 
     expect(texts(render())).not.toContain('추가');
+  });
+
+  it('keeps showing the hint, not "no results", while the query is too short to search', async () => {
+    const render = await hydratedRender();
+
+    for (const query of ['', '강', ' 강 ']) {
+      changeText(textInput(render()), query);
+      const rendered = texts(render());
+      expect(rendered).toContain('시·군·구나 동 이름을 두 글자 이상 입력하세요.');
+      expect(rendered).not.toContain('검색 결과가 없습니다. 다른 이름으로 검색해 보세요.');
+    }
+  });
+
+  it('says so when a searchable query matches nothing', async () => {
+    const render = await hydratedRender();
+
+    changeText(textInput(render()), '없는지역이름입니다');
+    const rendered = texts(render());
+
+    expect(rendered).toContain('검색 결과가 없습니다. 다른 이름으로 검색해 보세요.');
+    expect(rendered).not.toContain('시·군·구나 동 이름을 두 글자 이상 입력하세요.');
+    expect(rendered).not.toContain('추가');
+  });
+
+  it('shows neither the hint nor the "no results" message once there are results', async () => {
+    const render = await hydratedRender();
+
+    changeText(textInput(render()), '강남구');
+    const rendered = texts(render());
+
+    expect(rendered).toContain('추가');
+    expect(rendered).not.toContain('시·군·구나 동 이름을 두 글자 이상 입력하세요.');
+    expect(rendered).not.toContain('검색 결과가 없습니다. 다른 이름으로 검색해 보세요.');
   });
 
   it('shows each real result\'s fullName with an "추가" control once the query reaches 2 characters', async () => {

@@ -15,8 +15,20 @@ const ADD_ERROR_MESSAGES: Readonly<Record<string, string>> = {
 };
 const GENERIC_ADD_ERROR_MESSAGE = '지역을 저장하지 못했습니다.';
 
+/** The search only runs from two characters; shorter input gets the hint instead of "no results". */
+const MINIMUM_QUERY_LENGTH = 2;
+
+const SEARCH_HINT_MESSAGE = '시·군·구나 동 이름을 두 글자 이상 입력하세요.';
+const SEARCH_HINT_EXAMPLE = '예: 종로구, 해운대, 서귀포';
+const NO_RESULTS_MESSAGE = '검색 결과가 없습니다. 다른 이름으로 검색해 보세요.';
+
 function describeAddError(kind: string): string {
   return ADD_ERROR_MESSAGES[kind] ?? GENERIC_ADD_ERROR_MESSAGE;
+}
+
+/** Whether the typed text is long enough for the catalog search to run (whitespace ignored). */
+function isSearchableQuery(query: string): boolean {
+  return query.replace(/\s+/g, '').length >= MINIMUM_QUERY_LENGTH;
 }
 
 /**
@@ -27,6 +39,10 @@ function describeAddError(kind: string): string {
  * (`createSavedLocationCandidateFromKmaCatalogEntry`) and persists it through the existing
  * application store's `add()`, which alone owns duplicate detection, the `SAVING` write dimension,
  * and the actual write to device storage.
+ *
+ * This is the first screen a new user works with, so it carries its own header (the navigator's
+ * header is hidden for this route), a hint before a search can run, and an explicit message when a
+ * search finds nothing. Every colour is set explicitly — nothing depends on the system theme.
  */
 export default function LocationSearchScreen() {
   const router = useRouter();
@@ -42,6 +58,7 @@ export default function LocationSearchScreen() {
   const results: readonly KmaKoreanLocationCatalogEntry[] = searchResult.ok
     ? searchResult.locations
     : [];
+  const searchable = isSearchableQuery(query);
 
   function handleQueryChange(next: string): void {
     setQuery(next);
@@ -69,106 +86,216 @@ export default function LocationSearchScreen() {
   }
 
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>지역 추가</Text>
+    <View style={styles.screen}>
+      <View style={styles.page}>
+        <View style={styles.header}>
+          <Text accessibilityRole="header" style={styles.title}>
+            지역 추가
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="뒤로 가기"
+            onPress={() => router.back()}
+            style={styles.backButton}
+          >
+            <Text style={styles.backButtonLabel}>뒤로</Text>
+          </Pressable>
+        </View>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="뒤로 가기"
-        onPress={() => router.back()}
-        style={styles.button}
-      >
-        <Text style={styles.buttonLabel}>뒤로</Text>
-      </Pressable>
+        <TextInput
+          accessibilityLabel="지역 검색어 입력"
+          placeholder="지역명을 입력하세요"
+          placeholderTextColor={TEXT_PLACEHOLDER}
+          value={query}
+          onChangeText={handleQueryChange}
+          autoCorrect={false}
+          autoFocus
+          returnKeyType="search"
+          style={styles.input}
+        />
 
-      <TextInput
-        accessibilityLabel="지역 검색어 입력"
-        placeholder="지역명을 입력하세요"
-        value={query}
-        onChangeText={handleQueryChange}
-        autoCorrect={false}
-        style={styles.input}
-      />
-
-      {/*
-        The result list is scrollable: a query can return up to the search default of 30 rows, which
-        overflows the viewport. `keyboardShouldPersistTaps="handled"` keeps the first tap on an
-        "추가" control working while the keyboard is still open, instead of being swallowed by the
-        keyboard dismissal. A plain ScrollView is enough at this size — no virtualization needed.
-      */}
-      <ScrollView
-        style={styles.results}
-        contentContainerStyle={styles.list}
-        keyboardShouldPersistTaps="handled"
-      >
-        {results.map((entry) => (
-          <View key={entry.id} style={styles.row}>
-            <Text style={styles.rowLabel}>{entry.fullName}</Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`${entry.fullName} 추가`}
-              disabled={isSaving}
-              onPress={() => {
-                void handleAdd(entry);
-              }}
-              style={styles.button}
-            >
-              <Text style={styles.buttonLabel}>추가</Text>
-            </Pressable>
+        {addErrorMessage !== null ? (
+          <View style={styles.errorNotice}>
+            <Text style={styles.errorNoticeText}>{addErrorMessage}</Text>
           </View>
-        ))}
-      </ScrollView>
+        ) : null}
 
-      {addErrorMessage !== null ? <Text style={styles.text}>{addErrorMessage}</Text> : null}
+        {!searchable ? (
+          <View style={styles.messageCard}>
+            <Text style={styles.messageText}>{SEARCH_HINT_MESSAGE}</Text>
+            <Text style={styles.messageExample}>{SEARCH_HINT_EXAMPLE}</Text>
+          </View>
+        ) : null}
+
+        {searchable && results.length === 0 ? (
+          <View style={styles.messageCard}>
+            <Text style={styles.messageText}>{NO_RESULTS_MESSAGE}</Text>
+          </View>
+        ) : null}
+
+        {/*
+          The result list is scrollable: a query can return up to the search default of 30 rows, which
+          overflows the viewport. `keyboardShouldPersistTaps="handled"` keeps the first tap on an
+          "추가" control working while the keyboard is still open, instead of being swallowed by the
+          keyboard dismissal. A plain ScrollView is enough at this size — no virtualization needed.
+        */}
+        <ScrollView
+          style={styles.results}
+          contentContainerStyle={styles.list}
+          keyboardShouldPersistTaps="handled"
+        >
+          {results.map((entry) => (
+            <View key={entry.id} style={styles.row}>
+              <Text style={styles.rowLabel}>{entry.fullName}</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`${entry.fullName} 추가`}
+                disabled={isSaving}
+                onPress={() => {
+                  void handleAdd(entry);
+                }}
+                style={isSaving ? styles.addButtonDisabled : styles.addButton}
+              >
+                <Text style={styles.addButtonLabel}>추가</Text>
+              </Pressable>
+            </View>
+          ))}
+        </ScrollView>
+      </View>
     </View>
   );
 }
 
+// The same application palette the tab screens use, kept as local constants like theirs.
+const PAGE_BACKGROUND = '#EEF2F7';
+const CARD_BACKGROUND = '#FFFFFF';
+const TEXT_PRIMARY = '#16202B';
+const TEXT_SECONDARY = '#5B6472';
+const TEXT_PLACEHOLDER = '#8A93A0';
+const BORDER_COLOR = '#E1E7EF';
+const ACCENT_COLOR = '#2F6FED';
+const ERROR_BACKGROUND = '#FDECEC';
+const ERROR_BORDER = '#F3B9B9';
+const ERROR_TEXT = '#8F1D1D';
+
 const styles = StyleSheet.create({
-  container: {
+  screen: {
     flex: 1,
-    gap: 16,
-    padding: 16,
+    backgroundColor: PAGE_BACKGROUND,
+    alignItems: 'center',
+  },
+  page: {
+    flex: 1,
+    width: '100%',
+    maxWidth: 480,
+    paddingHorizontal: 18,
+    paddingTop: 20,
+    gap: 14,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
   title: {
-    fontSize: 20,
-    fontWeight: '600',
+    fontSize: 26,
+    fontWeight: '700',
+    color: TEXT_PRIMARY,
   },
-  text: {
-    fontSize: 16,
+  backButton: {
+    minHeight: 48,
+    minWidth: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  backButtonLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: ACCENT_COLOR,
   },
   input: {
-    minHeight: 48,
+    minHeight: 52,
+    backgroundColor: CARD_BACKGROUND,
     borderWidth: 1,
-    borderColor: '#999999',
-    borderRadius: 8,
-    paddingHorizontal: 12,
+    borderColor: BORDER_COLOR,
+    borderRadius: 12,
+    paddingHorizontal: 14,
     fontSize: 16,
+    color: TEXT_PRIMARY,
+  },
+  messageCard: {
+    backgroundColor: CARD_BACKGROUND,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: BORDER_COLOR,
+    padding: 16,
+    gap: 6,
+  },
+  messageText: {
+    fontSize: 15,
+    color: TEXT_PRIMARY,
+  },
+  messageExample: {
+    fontSize: 14,
+    color: TEXT_SECONDARY,
+  },
+  errorNotice: {
+    backgroundColor: ERROR_BACKGROUND,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: ERROR_BORDER,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+  },
+  errorNoticeText: {
+    fontSize: 14,
+    color: ERROR_TEXT,
   },
   results: {
     flex: 1,
   },
   list: {
     gap: 8,
+    paddingBottom: 24,
   },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
+    backgroundColor: CARD_BACKGROUND,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: BORDER_COLOR,
+    paddingLeft: 16,
+    paddingRight: 8,
+    paddingVertical: 4,
   },
   rowLabel: {
     flexShrink: 1,
     fontSize: 16,
+    color: TEXT_PRIMARY,
   },
-  button: {
+  addButton: {
     minHeight: 48,
-    minWidth: 48,
+    minWidth: 64,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
   },
-  buttonLabel: {
-    fontSize: 16,
+  // The same touch target, dimmed while a save is in flight.
+  addButtonDisabled: {
+    minHeight: 48,
+    minWidth: 64,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    opacity: 0.4,
+  },
+  addButtonLabel: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: ACCENT_COLOR,
   },
 });

@@ -164,3 +164,17 @@ Hourly는 `data.data.hourly` 전체를 응답 순서 그대로 표시합니다 �
 - current/daily/AirKorea/alerts, response cache, lifestyle-engine 연동.
 - 실제 `EXPO_PUBLIC_API_BASE_URL` 운영 값 설정과 실제 endpoint 검증.
 - 완성형 Today 디자인, 위치 권한, reorder UI.
+
+## 요청 시간 제한 (2026-12-02 추가)
+
+날씨 요청 하나가 15초 안에 끝나지 않으면 앱이 요청을 중단하고 `ERROR` / `NETWORK` 상태로 바꿉니다.
+화면에는 "네트워크 연결을 확인해 주세요" 문구와 다시 시도 버튼이 나옵니다. `fetch`와 안드로이드
+네트워크 계층에는 자체 시간 제한이 없어서, 이 제한이 없으면 연결이 멈춘 요청이 끝없이 "불러오는 중"으로
+남습니다.
+
+- 값은 `apps/mobile/src/weather-query/mobile-weather-query-production.ts`의
+  `MOBILE_WEATHER_REQUEST_TIMEOUT_MILLISECONDS`입니다.
+- 제한 시간이 지난 뒤 늦게 도착한 응답은 버립니다(성공 응답이어도 화면을 바꾸지 않음).
+- 타이머는 요청이 진행 중일 때만 하나 존재하고, 요청이 끝나거나 다른 요청으로 바뀌거나 초기화되면
+  지웁니다.
+- 다시 시도는 기존 `retry()` 그대로입니다.

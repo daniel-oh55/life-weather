@@ -56,6 +56,17 @@ vi.mock('expo-router', () => ({
 }));
 
 // ---------------------------------------------------------------------------
+// The safe-area hook is native-backed, so it is replaced with a fixed top inset the test can
+// recognise in the screen options.
+// ---------------------------------------------------------------------------
+
+const TOP_INSET = 31;
+
+vi.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 31, bottom: 0, left: 0, right: 0 }),
+}));
+
+// ---------------------------------------------------------------------------
 // The production ads runtime store is replaced with a call-recording mock so this test can assert
 // `RootLayout` starts it exactly once from the same single mount effect, without loading the real
 // `react-native-google-mobile-ads` native module. The store's own consent/initialize contract is
@@ -113,17 +124,30 @@ describe('RootLayout call', () => {
     // `statusBarStyle` screen option (Android defaults to `light`), not via a new dependency or a
     // second mount effect.
     expect(element.props.screenOptions).toEqual({ statusBarStyle: 'dark' });
-    // The root Stack declares only the "(tabs)" screen (header hidden, so the Tabs navigator owns
-    // its own headers). "locations" is intentionally left undeclared, so it keeps Expo Router's
-    // default Stack screen behavior (including the existing back navigation) unchanged.
-    const stackChildren = Array.isArray(element.props.children)
-      ? element.props.children
-      : [element.props.children];
-    expect(stackChildren).toHaveLength(1);
-    const tabsScreenElement = stackChildren[0] as { type: unknown; props: Record<string, unknown> };
+    // The root Stack declares two screens. "(tabs)" hides the header so the Tabs navigator owns its
+    // own. "locations" hides it too — the screen draws its own "지역 추가" header, and the default
+    // one would show the route name — and pads its container with the top inset so that header does
+    // not start under the status bar.
+    const stackChildren = (
+      Array.isArray(element.props.children) ? element.props.children : [element.props.children]
+    ).filter(
+      (child: unknown): child is { type: unknown; props: Record<string, unknown> } =>
+        typeof child === 'object' && child !== null && 'props' in child,
+    );
+    expect(stackChildren).toHaveLength(2);
+    const [tabsScreenElement, locationsScreenElement] = stackChildren;
     expect(tabsScreenElement.type).toBe(Stack.Screen);
     expect(tabsScreenElement.props.name).toBe('(tabs)');
     expect(tabsScreenElement.props.options).toEqual({ headerShown: false });
+    expect(locationsScreenElement.type).toBe(Stack.Screen);
+    expect(locationsScreenElement.props.name).toBe('locations');
+    const locationsOptions = locationsScreenElement.props.options as {
+      headerShown: boolean;
+      contentStyle: { paddingTop: number; backgroundColor: string };
+    };
+    expect(locationsOptions.headerShown).toBe(false);
+    expect(locationsOptions.contentStyle.paddingTop).toBe(TOP_INSET);
+    expect(typeof locationsOptions.contentStyle.backgroundColor).toBe('string');
     expect(useEffectMock).toHaveBeenCalledTimes(1);
     expect(capturedEffects).toHaveLength(1);
     expect(capturedEffects[0]?.deps).toEqual([]);

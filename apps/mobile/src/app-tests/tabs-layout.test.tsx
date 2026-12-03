@@ -16,6 +16,26 @@ vi.mock('react-native', () => ({
 }));
 
 // ---------------------------------------------------------------------------
+// The icon font component and the safe-area hook are native-backed modules this Node setup cannot
+// load, so each is replaced with a minimal stand-in: a marker icon component whose props the test
+// reads, and a fixed top inset.
+// ---------------------------------------------------------------------------
+
+const MockIonicons = vi.hoisted(() => function MockIonicons(): null {
+  return null;
+});
+
+vi.mock('@expo/vector-icons/Ionicons', () => ({
+  default: MockIonicons,
+}));
+
+const TOP_INSET = 31;
+
+vi.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 31, bottom: 0, left: 0, right: 0 }),
+}));
+
+// ---------------------------------------------------------------------------
 // `expo-router`'s `Tabs` is replaced with a minimal marker component (plus a `.Screen`
 // sub-component) so the test can assert the declared tab routes and their options without loading
 // real navigation.
@@ -123,15 +143,42 @@ describe('(tabs) layout', () => {
       expect(typeof (screen.props.options as Record<string, unknown>).tabBarIcon).toBe('function');
     }
 
-    // Each route's icon renders a visibly distinct glyph — no two tabs share the same icon.
-    const glyphs = screens.map((screen) => {
+    // Each route renders a real icon (not a text glyph) with the navigator's own tint and size, and
+    // no two tabs share the same icon — neither while inactive nor while active.
+    const iconFor = (screen: ElementLike, focused: boolean) => {
       const tabBarIcon = (screen.props.options as Record<string, unknown>).tabBarIcon as (
-        props: { color: string; focused: boolean },
-      ) => { props: { children: unknown } };
-      const iconElement = tabBarIcon({ color: '#000000', focused: false });
-      return iconElement.props.children;
-    });
-    expect(new Set(glyphs).size).toBe(5);
+        props: { color: string; focused: boolean; size: number },
+      ) => ElementLike;
+      return tabBarIcon({ color: '#123456', focused, size: 26 });
+    };
+
+    const inactive = screens.map((screen) => iconFor(screen, false));
+    const active = screens.map((screen) => iconFor(screen, true));
+
+    for (const icon of [...inactive, ...active]) {
+      expect(icon.type).toBe(MockIonicons);
+      expect(icon.props.color).toBe('#123456');
+      expect(icon.props.size).toBe(26);
+      expect(typeof icon.props.name).toBe('string');
+    }
+    expect(new Set(inactive.map((icon) => icon.props.name)).size).toBe(5);
+    expect(new Set(active.map((icon) => icon.props.name)).size).toBe(5);
+
+    // The active state is the filled variant of the same shape as the inactive outline.
+    for (let index = 0; index < screens.length; index += 1) {
+      expect(inactive[index]!.props.name).toBe(`${String(active[index]!.props.name)}-outline`);
+    }
+  });
+
+  it('keeps every tab screen clear of the status bar by padding the scene with the top inset', async () => {
+    const { default: TabsLayout } = await import('../app/(tabs)/_layout');
+
+    const screenOptions = TabsLayout().props.screenOptions as {
+      sceneStyle: { paddingTop: number; backgroundColor: string };
+    };
+
+    expect(screenOptions.sceneStyle.paddingTop).toBe(TOP_INSET);
+    expect(typeof screenOptions.sceneStyle.backgroundColor).toBe('string');
   });
 
   it('reads useMobileSavedLocations() exactly once and hands the exact snapshot to the lifecycle hook exactly once', async () => {
