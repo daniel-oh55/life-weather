@@ -418,7 +418,10 @@ using an already-registered server-only `KMA_SERVICE_KEY` (never printed anywher
 - 기상청 초단기실황
 - 에어코리아 근접 측정소 → 측정값(이 갈래 안에서는 순서대로). 근접 측정소 조회에 쓰는 좌표는
   위도·경도에서 직접 계산하므로 요청이 없습니다(`apps/api/src/services/airkorea-tm-projection.ts`).
-  동·구·시 어느 단위의 지역이든 대기질을 조회합니다.
+  동·구·시 어느 단위의 지역이든 대기질을 조회합니다. 가장 가까운 측정소가 응답은 했지만
+  미세먼지·초미세먼지 값이 둘 다 비어 있으면(점검·통신장애) 다음으로 가까운 측정소를 순서대로
+  최대 3곳까지 묻습니다. 측정값 요청 자체가 실패하면 더 묻지 않습니다
+  (`apps/api/src/services/airkorea-location-current-air-quality.ts`).
 
 응답 시간은 갈래들의 합이 아니라 가장 느린 갈래에 맞춰집니다. 결과를 합치는 규칙은 그대로입니다.
 단기예보 쪽의 지역 판정(지원하지 않는 지역)이 우선이고, 초단기실황이나 에어코리아가 실패하면 해당

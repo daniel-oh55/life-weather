@@ -427,7 +427,7 @@ function dispatchFetchWithAirKorea(handlers: {
   readonly vilageFcst: (callIndex: number) => Response;
   readonly ultraSrtNcst: (callIndex: number) => Response;
   readonly nearbyStation: () => Response;
-  readonly currentAirQuality: () => Response;
+  readonly currentAirQuality: (url: URL) => Response;
   readonly dayAnchor?: (url: URL) => Response;
 }) {
   const calls: FetchRecord[] = [];
@@ -465,7 +465,7 @@ function dispatchFetchWithAirKorea(handlers: {
       return Promise.resolve(handlers.nearbyStation());
     }
     if (requestUrl.pathname.endsWith('/getMsrstnAcctoRltmMesureDnsty')) {
-      return Promise.resolve(handlers.currentAirQuality());
+      return Promise.resolve(handlers.currentAirQuality(requestUrl));
     }
     throw new Error(`test setup: unexpected fetch path ${requestUrl.pathname}`);
   }) as unknown as typeof fetch;
@@ -1200,6 +1200,85 @@ describe('production app integration — POST /weather', () => {
     expectNoForbiddenKeys(body);
     expectNoLeakage(body, FAKE_AIRKOREA_SERVICE_KEY);
     expect(Object.keys(body).sort()).toEqual(['data', 'meta', 'ok']);
+  });
+
+  it('A3b. the closest AirKorea station is out of service → 200 with the next station values, real production combined graph end to end', async () => {
+    // What AirKorea returned on 2026-12-03 around 서울 종로구: the closest station answers normally
+    // but with every measurement missing ("통신장애"), while the next one has values.
+    const outOfService = {
+      pm10Value: '-',
+      pm25Value: '-',
+      o3Value: '-',
+      khaiValue: '-',
+      khaiGrade: null,
+      pm10Grade: null,
+      pm25Grade: null,
+      o3Grade: null,
+    };
+    const requestedStations: string[] = [];
+    const { fetchImpl, calls } = dispatchFetchWithAirKorea({
+      vilageFcst: () => jsonOk(successBody(completeShortSlotItems('0500'))),
+      ultraSrtNcst: () => jsonOk(successBody(fullCurrentSlotItems())),
+      // Listed farthest first: the order used must come from the distances, not from this array.
+      nearbyStation: () =>
+        jsonOk(
+          nearbyStationSuccessBody([
+            nearbyStationItem({ tm: 1.5, stationName: '청계천로' }),
+            nearbyStationItem({ tm: 1.3, stationName: '종로' }),
+            nearbyStationItem({ tm: 0.8, stationName: '중구' }),
+          ]),
+        ),
+      currentAirQuality: (url) => {
+        const stationName = url.searchParams.get('stationName') ?? '';
+        requestedStations.push(stationName);
+        return jsonOk(
+          currentAirQualitySuccessBody([
+            stationName === '중구'
+              ? currentAirQualityItem({ stationName, ...outOfService })
+              : currentAirQualityItem({ stationName, pm10Value: '40', pm25Value: '23' }),
+          ]),
+        );
+      },
+    });
+    const { clock } = scriptedClock([
+      CLOCK_AT_0510_KST_20260722,
+      CURRENT_REQUEST_EPOCH_MS,
+      FETCHED_AT_EPOCH_MS,
+      CURRENT_FETCHED_AT_EPOCH_MS,
+      AIRKOREA_FETCHED_AT_EPOCH_MS,
+    ]);
+    const app = buildApp({
+      serviceKey: FAKE_KMA_SERVICE_KEY,
+      airKoreaServiceKey: FAKE_AIRKOREA_SERVICE_KEY,
+      fetchImpl,
+      clock,
+      now: () => new Date(META_GENERATED_AT_ISO),
+      createRequestId: () => 'req-integration-airkorea-next-station',
+    });
+
+    const res = await postWeather(app, { body: leafRequestBody() });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as WeatherResponseV1;
+    expect(weatherSuccessResponseV1.safeParse(body).success).toBe(true);
+    if (!body.ok) {
+      throw new Error('expected a success response');
+    }
+
+    // The closest station was asked first, then the next one; the third was never needed.
+    expect(requestedStations).toEqual(['중구', '종로']);
+    expect(calls).toHaveLength(5);
+
+    const airQuality = body.data.airQuality.current;
+    expect(airQuality).not.toBeNull();
+    expect(airQuality!.pm10MicrogramsPerCubicMeter).toBe(40);
+    expect(airQuality!.pm25MicrogramsPerCubicMeter).toBe(23);
+    expect(body.data.missingSections).not.toContain('AIR_QUALITY_CURRENT');
+    expect(body.data.sources.filter((source) => source.provider === 'AIR_KOREA')).toHaveLength(1);
+
+    // No station name or internal detail reaches the public response.
+    expectNoForbiddenKeys(body);
+    expectNoLeakage(body, FAKE_AIRKOREA_SERVICE_KEY, '중구', '청계천로');
   });
 
   it('A4. a selected KMA short forecast containing a complete calendar day → 200 with a populated data.daily and DAILY no longer missing', async () => {

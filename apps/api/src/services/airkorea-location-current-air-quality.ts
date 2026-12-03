@@ -8,9 +8,10 @@
  *   → supported-location check (KR)
  *   → tmProjector({ latitude, longitude })                     // local projection, no request
  *   → nearbyStationProvider.fetchNearbyStations({ tmX, tmY })            // PR #83
- *   → closest-station selection (distance, then stationName tie-break)
- *   → currentAirQualityProvider.fetchCurrentAirQuality({ stationName })  // PR #82
- *   → normalizeAirKoreaCurrentAirQuality                                  // existing PR #82 normalizer
+ *   → stations ordered by distance (then stationName tie-break)
+ *   → for the closest station, then the next ones only while a station yields no PM value:
+ *       currentAirQualityProvider.fetchCurrentAirQuality({ stationName })  // PR #82
+ *       normalizeAirKoreaCurrentAirQuality                                  // existing PR #82 normalizer
  *   → { ok: true, current }
  * ```
  *
@@ -32,20 +33,36 @@
  * country fails closed as `UNSUPPORTED_COUNTRY`; a position the projector rejects (outside the
  * Korean TM area) as `UNSUPPORTED_LOCATION`. The administrative names are not used.
  *
- * ### Closest-station selection
+ * ### Station order
  *
- * `distanceKm` is the primary key (smallest wins); `stationName` ascending (`<`/`>`, not
+ * `distanceKm` is the primary key (smallest first); `stationName` ascending (`<`/`>`, not
  * `localeCompare`) is a deterministic tie-break for equal distances only — never upstream array order.
  * PR #83 guarantees a provider success carries a non-empty station collection; if that invariant is
  * ever violated at runtime this service fails closed with a static `NEARBY_STATION_NOT_FOUND` LOCATION
  * error rather than fabricating a station.
  *
+ * ### Next-station fallback
+ *
+ * A station that is out of service still answers, with every measurement reported as missing (live
+ * check 2026-12-03: the 중구 station, 0.8 km from 종로구, reported "통신장애" while the 종로 station
+ * 1.3 km away had values). So the closest station is asked first, and the next one is asked only when
+ * a station's answer was received but carries no fine-dust value — its normalized PM10 and PM2.5 are
+ * both missing — or could not be normalized. The first station with a PM value wins. At most
+ * `MAX_STATIONS_TRIED` stations are asked.
+ *
+ * A measurement request that itself fails (timeout, network, upstream error) ends the search: when
+ * AirKorea is down, asking further stations would only add one timeout per station. If no station
+ * supplied a PM value, the result is exactly what the closest station alone gave — its values-missing
+ * success, its normalization failure, or its provider error — so nothing is reported from a station
+ * that had nothing to add.
+ *
  * ### Execution and failure semantics
  *
- * Strictly sequential — at most two network calls (nearby-station lookup, current-AQ lookup), never
- * `Promise.all`, no retry/fallback/cache. Every provider-stage failure carries the losing provider's
- * own error **by exact reference**, never re-classified. `options` (and any `AbortSignal` inside it)
- * is forwarded to both providers by the same reference; no `AbortController` is constructed here.
+ * Strictly sequential — one nearby-station lookup, then one current-AQ lookup per station tried
+ * (normally one, at most `MAX_STATIONS_TRIED`), never `Promise.all`, no retry/cache. A
+ * provider-stage failure carries the losing provider's own error **by exact reference**, never
+ * re-classified. `options` (and any `AbortSignal` inside it) is forwarded to every provider call by
+ * the same reference; no `AbortController` is constructed here.
  * The method is intentionally **not** `async`: `weatherLocation.parse`, a projector throw and a
  * first-provider synchronous throw propagate synchronously; every subsequent Promise rejection or
  * collaborator throw rejects the returned Promise with the same reference — there is no broad
@@ -122,25 +139,32 @@ export interface AirKoreaLocationCurrentAirQualityService {
 }
 
 /**
- * Pick the closest station: smallest `distanceKm`, ties broken by `stationName` ascending so the
- * choice never depends on upstream array order. `null` only for an empty collection.
+ * How many stations are asked for a measurement at most. The nearby-station lookup returns the
+ * three nearest stations, so this covers all of them and bounds the calls if it ever returns more.
  */
-function selectClosestStation(
+const MAX_STATIONS_TRIED = 3;
+
+/**
+ * Order stations nearest first: smallest `distanceKm`, ties broken by `stationName` ascending so
+ * the order never depends on upstream array order. Returns a new array; the input is not mutated.
+ */
+function orderStationsByDistance(
   stations: readonly AirKoreaNearbyStationCandidate[],
-): AirKoreaNearbyStationCandidate | null {
-  if (stations.length === 0) {
-    return null;
-  }
-  let closest = stations[0]!;
-  for (const candidate of stations.slice(1)) {
-    if (
-      candidate.distanceKm < closest.distanceKm ||
-      (candidate.distanceKm === closest.distanceKm && candidate.stationName < closest.stationName)
-    ) {
-      closest = candidate;
+): AirKoreaNearbyStationCandidate[] {
+  return [...stations].sort((a, b) => {
+    if (a.distanceKm !== b.distanceKm) {
+      return a.distanceKm < b.distanceKm ? -1 : 1;
     }
-  }
-  return closest;
+    if (a.stationName === b.stationName) {
+      return 0;
+    }
+    return a.stationName < b.stationName ? -1 : 1;
+  });
+}
+
+/** Whether a normalized measurement carries at least one fine-dust value. */
+function hasParticulateValue(current: CurrentAirQuality): boolean {
+  return current.pm10MicrogramsPerCubicMeter !== null || current.pm25MicrogramsPerCubicMeter !== null;
 }
 
 /**
@@ -182,8 +206,11 @@ export function createAirKoreaLocationCurrentAirQualityService(
             return { ok: false, stage: 'NEARBY_STATION_PROVIDER', error: nearbyResult.error };
           }
 
-          const closest = selectClosestStation(nearbyResult.stations);
-          if (closest === null) {
+          const candidates = orderStationsByDistance(nearbyResult.stations).slice(
+            0,
+            MAX_STATIONS_TRIED,
+          );
+          if (candidates.length === 0) {
             return {
               ok: false,
               stage: 'LOCATION',
@@ -191,20 +218,41 @@ export function createAirKoreaLocationCurrentAirQualityService(
             };
           }
 
-          return currentAirQualityProvider
-            .fetchCurrentAirQuality({ stationName: closest.stationName }, options)
-            .then((currentResult): AirKoreaLocationCurrentAirQualityResult => {
-              if (!currentResult.ok) {
-                return { ok: false, stage: 'CURRENT_PROVIDER', error: currentResult.error };
-              }
+          // Ask the station at `index`. `closestOutcome` is what the closest station gave once it
+          // has been asked; it is the answer whenever no station supplies a PM value.
+          const askStation = (
+            index: number,
+            closestOutcome: AirKoreaLocationCurrentAirQualityResult | null,
+          ): Promise<AirKoreaLocationCurrentAirQualityResult> =>
+            currentAirQualityProvider
+              .fetchCurrentAirQuality({ stationName: candidates[index]!.stationName }, options)
+              .then((currentResult): AirKoreaLocationCurrentAirQualityResult | Promise<AirKoreaLocationCurrentAirQualityResult> => {
+                if (!currentResult.ok) {
+                  // The request itself failed: stop here rather than queue more calls behind it.
+                  return (
+                    closestOutcome ?? {
+                      ok: false,
+                      stage: 'CURRENT_PROVIDER',
+                      error: currentResult.error,
+                    }
+                  );
+                }
 
-              const normalized = normalizeAirKoreaCurrentAirQuality(currentResult.observation);
-              if (!normalized.ok) {
-                return { ok: false, stage: 'NORMALIZATION', issues: normalized.issues };
-              }
+                const normalized = normalizeAirKoreaCurrentAirQuality(currentResult.observation);
+                if (normalized.ok && hasParticulateValue(normalized.current)) {
+                  return { ok: true, current: normalized.current };
+                }
 
-              return { ok: true, current: normalized.current };
-            });
+                const outcome: AirKoreaLocationCurrentAirQualityResult =
+                  closestOutcome ??
+                  (normalized.ok
+                    ? { ok: true, current: normalized.current }
+                    : { ok: false, stage: 'NORMALIZATION', issues: normalized.issues });
+
+                return index + 1 < candidates.length ? askStation(index + 1, outcome) : outcome;
+              });
+
+          return askStation(0, null);
         });
     },
   };
