@@ -78,8 +78,7 @@ public `pnpm typecheck`와 `pnpm test`는 shared runtime package를 먼저 빌�
 
 `dist/`는 gitignored build artifact입니다. 직접 수정하거나 commit하지 마세요.
 
-## AI 작업과 PR 흐름
+## 작업 규칙과 PR 흐름
 
-AI 작업 규칙은 [`../AGENTS.md`](../AGENTS.md)와
-[`AI_WORKFLOW.md`](AI_WORKFLOW.md)를 따릅니다. 작업 branch에서 변경하고 Draft PR을 연 뒤
-review를 거쳐야 하며, Ready 전환과 merge는 Owner가 결정합니다.
+작업 규칙은 [`../AGENTS.md`](../AGENTS.md)를 따릅니다. 브랜치에서 변경하고 PR을 연 뒤 CI가
+통과하면 Owner가 병합을 결정합니다.
